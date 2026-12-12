@@ -1,145 +1,629 @@
-# RPi-TMon-MQTT v1.1.0
+# RPi-TMon-MQTT v1.2.0 (development)
 
 Raspberry-Pi Temperature Monitoring with MQTT integration (RPi-TMon-MQTT)
 Copyright (C) 2022 Alessio Rossini alessior@live.com
 
-This Python script reads the Raspberry Pi CPU temperature and publishes it to
-an MQTT broker. Release v1.1.0 adopts Paho MQTT v2 and its version 2 callback API.
-It publishes temperature only, not CPU utilization or RAM usage. Automatic
-startup is not provided.
+One Python process and one Paho MQTT v2 client publish **one complete JSON
+sample to one configured topic**, every 2 seconds by default. Each sample
+contains CPU temperature, aggregate CPU busy and I/O wait percentages, and RAM.
+There is no second publication to the old scalar temperature topic.
+Python runs directly: no compilation or new application dependencies are needed.
 
-## Prerequisites
+This is a development draft based on `v1.1.0` at
+`a95288ebce6ba7b9909b2796af42525bdfb07038`, not a deployment. Work remains in
+the isolated `feature/host-metrics` worktree. Do not modify or run a second
+producer alongside the checkout used by the active Pi service.
 
-- A Raspberry Pi running a 64-bit OS that reports `aarch64` in `uname -m`.
-  The code imports the temperature sensor only on this architecture; support
-  for other platforms or architectures is not claimed.
-- Access to the Raspberry Pi CPU temperature sensor through `gpiozero`.
-- Python 3, pip, and the Python `venv` module. No specific Python version
-  compatibility beyond this is claimed.
-- Git to clone the repository.
-- Network access to an MQTT broker, with its address, TCP port, credentials,
-  and permission to publish to the chosen topic. The script uses a plain TCP
-  MQTT connection; it does not configure TLS.
-- An MQTT client for checking received messages, such as `mosquitto_sub`.
+## Prerequisites and environment
 
-The pinned release dependencies in [requirements.txt](./requirements.txt) are:
+- Raspberry Pi host with a 64-bit OS reporting `aarch64`; the executable checks
+  this architecture. Other platforms/architectures are not claimed supported.
+- Access to the CPU temperature sensor via `gpiozero`, and read access to the
+  **host's** `/proc/stat` and `/proc/meminfo`. Container metrics are not evidence
+  of Raspberry Pi host measurements.
+- Python 3, pip and `venv`. Offline tests exercised Python 3.11 only.
+- Network access and publish permissions for the configured MQTT broker/topic.
+  The script uses plain TCP MQTT; TLS is not configured.
 
-- `paho-mqtt==2.1.0`
-- `gpiozero==2.0.1`
+The pins in [requirements.txt](./requirements.txt) remain:
+`paho-mqtt==2.1.0` and `gpiozero==2.0.1`.
 
-## Installation
+The [systemd installation guide](#managing-the-systemd-service) below creates a
+separate release directory and its own `.venv`, then installs these requirements.
+Do not overwrite the source or environment used by a running producer.
 
-Run these commands on the Raspberry Pi host, starting from a clean clone:
+## Private configuration
+
+[config.example.json](./config.example.json) contains only placeholder values.
+Use the [private service configuration procedure](#private-service-configuration)
+below to copy it without overwriting an existing file and give the service
+account exclusive unprivileged read access. Root administrators necessarily
+retain privileged access. Fill in settings privately on the approved host.
+Never copy the Pi's real configuration into this worktree, documentation or logs.
+`/config.json` remains ignored by Git; the example is intentionally trackable.
+
+### Parameters and validation
+
+| Key | Meaning / validation | Default |
+| --- | --- | --- |
+| `username`, `password` | MQTT credential strings | Required |
+| `server` | Nonempty broker address, not the measured host ID | Required |
+| `port` | JSON integer, 1..65535 | Required |
+| `timeout` | MQTT keepalive seconds, JSON integer, **0..65535**; 0 disables keepalive | Required |
+| `topic` | One nonempty MQTT publication topic, 1..65535 UTF-8 bytes, no wildcards/NUL | Required |
+| `host_id` | Measured host identifier, 1..255 UTF-8 bytes, no whitespace/control characters | Required |
+| `sample_interval_seconds` | Finite JSON number, 0.1..3600 | 2 |
+| `mqtt_connect_timeout_seconds` | Finite JSON number, 0.1..120 | 5 |
+| `mqtt_reconnect_min_seconds` | JSON integer, 1..3600 | 1 |
+| `mqtt_reconnect_max_seconds` | JSON integer, 1..3600, at least the minimum | 60 |
+| `mqtt_max_pending_messages` | JSON integer, 1..1024 | 4 |
+| `mqtt_shutdown_timeout_seconds` | Finite JSON number, 0.1..30; normal-disconnect grace | 2 |
+| `log_level` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` | INFO |
+
+Booleans are not accepted as numbers. Unknown settings, including the previous
+draft's `host_metrics_interval_seconds`, are rejected. There is only one cadence
+and one topic. Optional operational parameters take the defaults shown above;
+the supplied example specifies all of them explicitly.
+
+For the planned Pi cutover, privately set `host_id` to `thereds-dev` and `topic`
+to `thereds-dev/host-metrics/v1`. Neither value is a producer constant.
+Keep broker `server` separate from measured `host_id`. The former six-key
+configuration must be reviewed and extended with `host_id`; it must not be
+silently reused with the old CPU-Temp topic.
+
+### Configuration path
+
+Without `--config`, the script reads `config.json` beside
+[RPi-TMon-MQTT.py](./RPi-TMon-MQTT.py). An absolute `--config` path is used
+as given. A relative one is resolved against the script's directory, **not**
+the current working directory. There are no fixed installation paths in source.
+
+Examples for a separately authorized test host, using placeholders:
 
 ```sh
-git clone https://github.com/AxReds/RPi-TMon-MQTT.git
-cd RPi-TMon-MQTT
-git switch release/v1.1.0
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
+/ABSOLUTE/PROJECT/.venv/bin/python /ABSOLUTE/PROJECT/RPi-TMon-MQTT.py
+/ABSOLUTE/PROJECT/.venv/bin/python /ABSOLUTE/PROJECT/RPi-TMon-MQTT.py --config private/settings.json
+/ABSOLUTE/PROJECT/.venv/bin/python /ABSOLUTE/PROJECT/RPi-TMon-MQTT.py --config /ABSOLUTE/PRIVATE/settings.json
 ```
 
-If pip or `venv` is unavailable, install the corresponding Python tools using
-your Raspberry Pi OS package manager before continuing.
+Missing, unreadable or invalid configuration causes an error and nonzero exit
+before any client starts. No JSON is created automatically. Error messages show
+only fixed validation reasons/field names, not values, paths or credentials.
+These commands were not run on the Pi or against its broker.
 
-## Configuration
+## Complete JSON contract
 
-Create `config.json` in the same directory as
-[RPi-TMon-MQTT.py](./RPi-TMon-MQTT.py), regardless of the working directory
-used to launch the script. This is a local file, is not included in the
-repository, and is ignored by Git through the `/config.json` rule.
-Never commit credentials.
-
-Copy this valid JSON template and replace the string placeholders with your
-own values. The numbers `1883` and `60` are example port and keepalive values;
-adjust them for your broker, keeping them as JSON integers without quotes.
+QoS **0**, retain **false**, on the single `topic` from configuration.
+Exactly these ten keys are sent; this example is entirely synthetic:
 
 ```json
 {
-  "username": "YOUR_MQTT_USERNAME",
-  "password": "YOUR_MQTT_PASSWORD",
-  "server": "YOUR_MQTT_BROKER_HOST",
-  "port": 1883,
-  "timeout": 60,
-  "topic": "YOUR_MQTT_TOPIC"
+  "schema_version": 1,
+  "host": "my-raspberry-pi",
+  "sampled_at": "2026-12-12T02:00:02.123Z",
+  "cpu_temp_c": 47.2,
+  "cpu_busy_pct": 70.0,
+  "cpu_iowait_pct": 10.0,
+  "ram_used_pct": 75.0,
+  "ram_total_bytes": 1024000,
+  "ram_available_bytes": 256000,
+  "ram_used_bytes": 768000
 }
 ```
 
-- `username` and `password`: MQTT credentials, as strings.
-- `server`: broker IP address or hostname, as a string.
-- `port`: broker TCP port, as an integer.
-- `timeout`: MQTT keepalive interval in seconds, as an integer; it is not
-  the publishing interval or a connection timeout.
-- `topic`: publication topic, as a string, for example `thereds-dev/CPU-Temp`.
+- `host` comes from `host_id`. `sampled_at` is the UTC **measurement** time,
+  `YYYY-MM-DDTHH:MM:SS.mmmZ`, not transmission or ingestion time.
+- `cpu_temp_c` is a finite numeric temperature in degrees Celsius, using the
+  same `gpiozero.CPUTemperature` sensor.
+- CPU uses delta counters from the aggregate `cpu` row in `/proc/stat`.
+  Sum only user, nice, system, idle, iowait, irq, softirq and steal for the
+  denominator: guest/guest_nice are already included in user/nice. Busy excludes
+  **idle and iowait**; I/O wait is reported separately. Both are normalized
+  across all cores to 0..100%, not summed per-core percentages.
+- The first CPU read is baseline only, so normally the first JSON is sent after
+  2 seconds, not immediately. Counter regression/layout change or no advancement
+  skips that sample and uses the current counters as the next baseline.
+  A failed/malformed CPU read clears the baseline and requires two valid reads.
+- RAM uses `MemTotal` and `MemAvailable`. Linux `kB` is converted to bytes by
+  multiplying by 1024; used = total - available, with total > 0 and
+  0 <= available <= total. Byte quantities are integers; percentages are
+  rounded to three decimals.
+- Any invalid CPU, RAM, temperature or timestamp discards the **whole** sample.
+  There are no fictitious zeros or partial payloads. A RAM/temperature failure
+  still leaves a valid CPU reading available as the next CPU baseline.
 
-Protect the configuration on the Raspberry Pi:
+The cadence uses a monotonic clock, independent of UTC adjustments. Missed ticks
+are skipped without catch-up bursts. Collection continues during MQTT outages,
+but non-sendable samples are discarded, never backfilled.
+
+## MQTT lifecycle and shutdown
+
+The Paho v2 background loop connects asynchronously with the configured socket
+timeout and exponential reconnect backoff. `Collection:` and `MQTT:` logs
+distinguish measurement failures from connection/publication failures.
+
+Only accepted, incomplete publish handles are retained in memory, bounded by
+`mqtt_max_pending_messages`. This explicitly covers QoS 0, unlike Paho's own
+QoS > 0 queue setting alone. If disconnected, rejected or saturated, a new
+sample is dropped with a log; no measurements are saved on disk, no recovery
+queue is maintained, and no application replay or timestamp refresh occurs.
+Already-in-flight data can be delayed or lost: QoS 0 does not acknowledge broker
+receipt. Paho 2.1.0 clears unsent QoS 0 packets on reconnect. Lost handles,
+including `is_published()` errors, are logged and removed without terminating
+the monitor.
+
+SIGINT/Ctrl+C and SIGTERM stop collection and request normal MQTT disconnect.
+The producer waits up to `mqtt_shutdown_timeout_seconds` for the disconnect
+callback. Only if that fails/expires does it shut down an existing transport
+socket, then stop the network loop; a blocked outgoing queue must not be
+drained indefinitely. No samples are replayed during shutdown.
+
+OS DNS resolution can exceed the socket timeout and delay the Paho thread's
+termination before a socket exists. Real Pi shutdown timing is not verified;
+review the existing supervisor's stop deadline rather than claiming a hard
+real-time guarantee.
+
+## Managing the systemd service
+
+All commands in this section are **instructions for an authorized installer**,
+not operations performed by this documentation update. Automatic startup is
+documented only through systemd. Identify the current launcher first; never
+run two producers. This development draft is not itself a published release.
+
+Use the existing [unit template](./integrations/systemd/rpi-tmon-mqtt.service);
+edit a separate installation copy, not the repository's example.
+
+### Prepare a separate release
+
+Use a Debian/Raspberry Pi host running systemd as its service manager, with
+administrator privileges for installation. The producer must run as a non-root
+account with access to its sensor, host `/proc`, private settings and interpreter.
+Python 3, pip, `venv` and Git are required; an administrator can install the
+Debian packages if missing:
 
 ```sh
-chmod 600 config.json
+sudo apt-get update
+sudo apt-get install python3 python3-venv python3-pip git
 ```
 
-### First run without a configuration file
+From a trusted source checkout, choose an **existing reviewed release tag**
+containing the script, requirements, configuration example and unit template.
+Do not create a tag or use the mounted active checkout for these preparations.
+The following Bash example exports that tag into a new directory and installs
+dependencies only in that release's environment:
 
-If `config.json` is missing, the script prompts to create a default file.
-Answering `yes`, `y`, or simply pressing Enter creates a template beside the
-script. Any other answer leaves it uncreated. The script then exits without
-publishing; edit the file and run the script again.
+```bash
+RELEASE_TAG="REPLACE_WITH_REVIEWED_TAG"
+INSTALL_DIR="/opt/rpi-tmon-mqtt/releases/$RELEASE_TAG"
+(
+  set -e
+  set -o pipefail
+  git rev-parse --verify "${RELEASE_TAG}^{commit}"
+  sudo install -d -m 0755 /opt/rpi-tmon-mqtt/releases
+  sudo mkdir -m 0755 -- "$INSTALL_DIR"
+  git archive "$RELEASE_TAG" | sudo tar -x -C "$INSTALL_DIR"
+  sudo python3 -m venv "$INSTALL_DIR/.venv"
+  sudo "$INSTALL_DIR/.venv/bin/python" -m pip install -r "$INSTALL_DIR/requirements.txt"
+)
+```
 
-The generated template contains placeholder strings for every field,
-including `port` and `timeout`. Replace those two with JSON integers and fill
-in the other settings before restarting. Apply `chmod 600 config.json` to
-the generated file as well.
+Stop on any error. `mkdir` deliberately fails if the release directory exists;
+do not continue by extracting over it. Record the tag and resolved commit, and
+keep the prior release and `.venv` intact. Treat all paths above as generic
+installation examples, not paths from a particular Raspberry Pi.
 
-## Manual operation and verification
-
-On the Raspberry Pi host, from the repository directory:
+Use an existing suitable non-root account or have an administrator create one.
+For example, **only if this account does not already exist**:
 
 ```sh
-. .venv/bin/activate
-python RPi-TMon-MQTT.py
+sudo adduser --system --group --home /var/lib/rpi-tmon-mqtt --no-create-home rpimon
 ```
 
-The script reads and publishes the temperature every 2 seconds. Each payload
-is a numeric scalar in degrees Celsius, for example `47.2`, not a JSON object
-and not a value with a unit suffix. The destination is the configured `topic`.
+The service account needs read/traverse access to the release and `.venv`, not
+write access to application code. Review any sensor/group permissions on the
+actual host; do not switch to root as a workaround.
 
-To verify delivery, subscribe with an MQTT client using the same broker
-settings and topic. For example, with `mosquitto_sub` installed separately:
+### Private service configuration
+
+The following example assumes `INSTALL_DIR` from the previous step and the
+example account/group `rpimon`. Substitute your chosen non-root account and
+private paths consistently:
+
+```bash
+SERVICE_USER="rpimon"
+SERVICE_GROUP="rpimon"
+CONFIG_DIR="/var/lib/rpi-tmon-mqtt"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+if ! sudo test -d "$CONFIG_DIR"; then
+  sudo install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0700 "$CONFIG_DIR"
+fi
+sudo -u "$SERVICE_USER" bash -c '
+  umask 077
+  set -C
+  cat "$1" > "$2"
+' _ "$INSTALL_DIR/config.example.json" "$CONFIG_FILE"
+```
+
+Noclobber (`set -C`) refuses to overwrite an existing configuration. A new file
+belongs to the service user with mode `0600`; the private directory is `0700`.
+Edit it privately as that account. Do not put credentials in the unit, shell
+arguments, Git, documentation or logs. Keeping this file outside the source
+directory also keeps it outside Git; `/config.json` remains ignored for the
+default beside-script location.
+
+If the file/directory already exists, preserve its contents and permissions
+until ownership and migration have been reviewed. Do not blindly change them
+while the previous launcher may still need access. Before starting the service,
+verify that the intended account owns the file, its mode is `600`, its parent
+is private, and the account can read it:
 
 ```sh
-mosquitto_sub -h YOUR_MQTT_BROKER_HOST -p 1883 \
-  -u YOUR_MQTT_USERNAME -P YOUR_MQTT_PASSWORD \
-  -t 'thereds-dev/CPU-Temp' -v
+sudo stat -c '%a %U %G' "$CONFIG_FILE"
+sudo -u "$SERVICE_USER" test -r "$CONFIG_FILE"
+sudo -u "$SERVICE_USER" test -x "$INSTALL_DIR/.venv/bin/python"
+sudo -u "$SERVICE_USER" test -r "$INSTALL_DIR/RPi-TMon-MQTT.py"
 ```
 
-Replace the placeholders and example port, and use your actual configured
-topic. Avoid putting real passwords in shell history or exposing them in
-process arguments; use your client's protected credential configuration
-where available.
+These checks expose metadata only, not JSON contents. Complete any deliberate
+permission migration after stopping the old producer.
 
-Stop the script with **Ctrl+C**. Its broad exception handler may display a
-generic broker error even during an intentional interruption.
+### Prepare and verify the unit
 
-## Troubleshooting
+Create a staging copy in a fresh directory:
 
-- **Configuration:** Ensure `config.json` is beside the script, readable by
-  the account running it, and valid JSON with all six keys above. Keep
-  `port` and `timeout` as integers. A missing or unreadable file can trigger
-  the creation prompt; invalid JSON produces an invalid-data message.
-- **Broker:** Check the hostname, network reachability, TCP port, credentials,
-  and topic permissions. Use an MQTT subscriber to check the exact topic.
-  Correct the settings and restart the script after a failure; the script
-  does not implement its own retry loop for an initial connection failure.
-- **Sensor:** Run on the Raspberry Pi host and confirm `uname -m` reports
-  `aarch64`, the virtual environment has the pinned dependencies, and the
-  CPU temperature sensor is accessible to the running account. A sensor or
-  publishing error can also produce the generic broker error because the
-  same exception handler covers connection, reading, and publishing.
+```sh
+STAGING_DIR="$(mktemp -d)"
+cp "$INSTALL_DIR/integrations/systemd/rpi-tmon-mqtt.service" "$STAGING_DIR/rpi-tmon-mqtt.service"
+```
+
+Fill every placeholder in that copy:
+
+| Template setting | Replace with |
+| --- | --- |
+| `User=REPLACE_WITH_NON_ROOT_USER` | Your non-root service account, e.g. `rpimon` |
+| `WorkingDirectory=/ABSOLUTE/PATH/TO/PROJECT` | The absolute release directory |
+| First `ExecStart` argument | Absolute `INSTALL_DIR/.venv/bin/python` path |
+| Second `ExecStart` argument | Absolute `INSTALL_DIR/RPi-TMon-MQTT.py` path |
+| Path after `--config` | Absolute private configuration path |
+
+For example, these three lines would use generic paths:
+
+```ini
+User=rpimon
+WorkingDirectory=/opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG
+ExecStart=/opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG/.venv/bin/python /opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG/RPi-TMon-MQTT.py --config /var/lib/rpi-tmon-mqtt/config.json
+```
+
+Replace the tag placeholder too. Write literal absolute paths, not shell
+variables, into the unit. No virtual-environment activation or trailing `&` is
+needed: `Type=simple` runs Python in the foreground with the selected interpreter.
+Keep the template's `Restart=on-failure`, `RestartSec=5s`,
+`StartLimitIntervalSec=60s` and `StartLimitBurst=5`.
+
+`TimeoutStopSec=15s` is an example to review, not a measured Pi guarantee. It
+must exceed `mqtt_shutdown_timeout_seconds` with margin for connection timeout,
+network-thread termination and host/DNS delays. Do not set both deadlines equal;
+systemd can forcibly kill a process that exceeds its stop deadline.
+
+Verify the filled staging copy before installation:
+
+```sh
+sudo systemd-analyze verify "$STAGING_DIR/rpi-tmon-mqtt.service"
+```
+
+Resolve reported errors first. Syntax/path verification does not prove sensor
+permissions, MQTT connectivity or end-to-end data delivery.
+
+### Migrate without parallel producers
+
+Before the first systemd start, inventory the previous launcher and its running
+process. If it uses cron, disable **only** this producer's entry in the correct
+user's crontab (including root if appropriate), leaving unrelated jobs intact:
+
+```sh
+sudo crontab -u PREVIOUS_LAUNCH_USER -e
+```
+
+Do not remove an entire crontab. Disable any other previous boot hook for this
+producer as part of that reviewed migration. Stop a manual producer with Ctrl+C
+or SIGTERM to its **verified exact PID**, and wait for it to exit.
+
+The new Node-RED input must already be prepared and validated for the configured
+JSON topic/schema. Quiesce the previous input/writes and switch to one approved
+route feeding the unchanged historical temperature writer and new metrics
+writer. Never leave old/new inputs writing temperature together. See the
+[integration cutover and rollback guide](./integrations/README.md).
+
+Confirm no old producer remains before `systemctl start`. Do not enable a
+second service alongside the previous launcher. Returning to an older launcher
+is a separate, deliberate migration, not an automatic consequence of uninstall.
+
+### Install, start, verify, then enable boot startup
+
+For a **first installation only**, after the migration checks above:
+
+```sh
+sudo test ! -e /etc/systemd/system/rpi-tmon-mqtt.service &&
+sudo test ! -L /etc/systemd/system/rpi-tmon-mqtt.service &&
+sudo install -o root -g root -m 0644 "$STAGING_DIR/rpi-tmon-mqtt.service" /etc/systemd/system/rpi-tmon-mqtt.service &&
+sudo systemctl daemon-reload
+```
+
+If a unit of this name or its drop-ins already exists, preserve it and follow
+the update procedure instead of overwriting it blindly. `daemon-reload` makes
+systemd reread unit definitions; it does not start this producer.
+
+Start first and inspect the result:
+
+```sh
+sudo systemctl start rpi-tmon-mqtt.service
+sudo systemctl status rpi-tmon-mqtt.service --no-pager
+sudo journalctl -u rpi-tmon-mqtt.service -b -n 100 --no-pager
+```
+
+Verify that only one producer is running and that the existing approved MQTT
+client/Node-RED input receives complete JSON on the configured topic after the
+initial CPU baseline. Check historical temperature and new metric writes once
+per sample, with no duplicates. An `active` service alone is not proof of MQTT
+delivery: the client can remain alive while retrying a failed connection.
+
+**Only after successful verification**, enable startup at boot:
+
+```sh
+sudo systemctl enable rpi-tmon-mqtt.service
+sudo systemctl is-enabled rpi-tmon-mqtt.service
+```
+
+`start` runs the service now; `enable` configures future boot startup and does
+not replace the initial runtime/data checks.
+
+### Status, logs and restart limits
+
+```sh
+sudo systemctl status rpi-tmon-mqtt.service --no-pager
+sudo journalctl -u rpi-tmon-mqtt.service -b -n 100 --no-pager
+sudo journalctl -u rpi-tmon-mqtt.service -f
+```
+
+`-b` selects the current boot, `-n 100` shows recent records, and `-f` follows
+new records. Ctrl+C stops log following, not the service.
+
+- `Configuration:` means missing/unreadable JSON or invalid settings; startup
+  exits nonzero. Check the configured path, service-user access and schema
+  privately, without dumping credentials.
+- `Collection:` means sensor, RAM, CPU counters or sample-time trouble. The
+  first CPU baseline is expected; invalid samples are skipped, not filled with
+  zero or published partially.
+- `MQTT:` identifies connection/backoff, loss, saturation/drop and disconnect
+  events. Check broker reachability, ACL and topic privately. Use an appropriate
+  `log_level` (normally `INFO`) when diagnosing.
+
+Repeated startup failure can reach the template's five-starts-in-60-seconds
+limit. **Correct the underlying cause first**, reverify/reload the unit if it
+changed, then clear the failed/rate-limit state and restart:
+
+```sh
+sudo systemctl reset-failed rpi-tmon-mqtt.service
+sudo systemctl restart rpi-tmon-mqtt.service
+sudo systemctl status rpi-tmon-mqtt.service --no-pager
+```
+
+Do not repeatedly reset the limit to hide an unresolved startup error.
+
+### Update to another reviewed release
+
+- Record the current tag/commit, release directory, unit (including any
+   drop-ins), enabled state and private configuration path/ownership/mode.
+   Keep the old release and `.venv`. Preserve unit and configuration backups
+   in an administrator-controlled private location outside Git.
+- Repeat release preparation with a different reviewed tag and **new** directory;
+   create its `.venv` there, never over the active installation.
+- Review schema, topic, CLI and dependency changes and prepare the matching
+   Node-RED input before cutover. Reuse existing configuration only if compatible;
+   otherwise prepare a separate private versioned file with noclobber and fill
+   it privately. Never copy a template over the real JSON.
+- Prepare and verify a new staging unit pointing to the new interpreter/script
+   and appropriate absolute `--config`. Preserve a known-good previous unit.
+#### 1. Stop and verify producer exit
+
+```sh
+sudo systemctl stop rpi-tmon-mqtt.service
+```
+
+Manually verify that the service is inactive and the producer's verified PID
+has exited. If stopping fails or any producer remains, do not proceed.
+
+#### 2. Switch and verify the Node-RED route
+
+Quiesce pending writes, disable the previous input and select the reviewed
+input matching the new topic/schema. Manually verify that **only one route**
+can write historical temperature. Do not proceed if this check fails.
+
+#### 3. Install the unit and start
+
+Only after both manual checks succeed:
+
+```sh
+sudo install -o root -g root -m 0644 "$STAGING_DIR/rpi-tmon-mqtt.service" /etc/systemd/system/rpi-tmon-mqtt.service &&
+sudo systemctl daemon-reload &&
+sudo systemctl start rpi-tmon-mqtt.service
+```
+
+An error stops this chain. Only after it succeeds, inspect status and logs:
+
+```sh
+sudo systemctl status rpi-tmon-mqtt.service --no-pager
+sudo journalctl -u rpi-tmon-mqtt.service -b -n 100 --no-pager
+```
+
+Verify single-process operation, configured-topic arrival, schema, historical
+temperature identity/type, new point times and absence of duplicate writes.
+Do not delete the previous release, unit backup or private settings until the
+update has been accepted.
+
+### Roll back
+
+For a previous systemd installation, prepare the saved unit with paths to the
+retained previous release, `.venv` and private configuration. Set
+`PREVIOUS_UNIT_FILE` to its absolute location and check the old version's
+CLI/configuration behavior rather than assuming it supports new flags.
+
+#### 1. Stop and verify producer exit
+
+```sh
+sudo systemctl stop rpi-tmon-mqtt.service
+```
+
+Manually verify that the service is inactive and the producer's verified PID
+has exited. If stopping fails or any producer remains, do not proceed.
+
+#### 2. Restore and verify the Node-RED route
+
+Quiesce pending writes, disable the new input and restore the previous input
+matching the old topic/schema. Manually verify that **only one route** can
+write historical temperature. Do not proceed if this check fails.
+
+#### 3. Restore the unit and start
+
+After both manual checks succeed, restore any changed private configuration
+from its backup with original ownership/mode while stopped; never use
+documentation placeholders. Restore reviewed previous drop-ins separately
+before reloading systemd. Then run:
+
+```sh
+sudo install -o root -g root -m 0644 "$PREVIOUS_UNIT_FILE" /etc/systemd/system/rpi-tmon-mqtt.service &&
+sudo systemctl daemon-reload &&
+sudo systemctl start rpi-tmon-mqtt.service
+```
+
+An error stops this chain. Only after it succeeds, inspect status and logs:
+
+```sh
+sudo systemctl status rpi-tmon-mqtt.service --no-pager
+sudo journalctl -u rpi-tmon-mqtt.service -b -n 100 --no-pager
+```
+
+Verify data arrival and original series identity;
+do not delete historical data or perform an InfluxDB migration.
+
+If there was no previous systemd unit, restoration of the old launcher follows
+the [migration procedure](#migrate-without-parallel-producers), in reverse, only
+after the new service has been stopped/disabled. Never reactivate it in parallel.
+
+### Uninstall only the service
+
+```sh
+sudo systemctl disable --now rpi-tmon-mqtt.service &&
+sudo rm -- /etc/systemd/system/rpi-tmon-mqtt.service &&
+sudo systemctl daemon-reload
+```
+
+If `disable --now` fails, the unit is not removed and reloading is not attempted.
+Correct the failure before continuing. `disable --now` stops the service and
+removes its boot enablement. Remove only
+this custom unit file: do **not** automatically delete configuration, source
+releases, `.venv`, backups or historical database data. Inventory any packaged
+unit/drop-ins beforehand; removing an override must not unintentionally expose
+another launcher. Do not remove other units or directories as cleanup.
+
+Uninstalling the service does not authorize or automatically restore an older
+startup method. Any such return requires a separate reviewed migration with
+the matching Node-RED input and no second producer.
+
+## Integration drafts
+
+### Node-RED before and after
+
+**Before: scalar temperature on the legacy topic**
+
+```mermaid
+flowchart LR
+    P0["Previous scalar-temperature producer"] --> B0["Existing MQTT broker"]
+    B0 --> M0["Existing MQTT In: legacy topic"]
+    M0 --> T0["Existing scalar-temperature chain"]
+    T0 --> W0["Existing InfluxDB temperature writer: historical series"]
+```
+
+Text connections: previous producer -> existing broker -> legacy MQTT In ->
+first scalar-temperature node -> remaining unchanged chain -> historical writer.
+
+**After: one complete JSON input, two Function outputs**
+
+```mermaid
+flowchart LR
+    P1["New complete-JSON producer"] --> B1["Same MQTT broker"]
+    B1 --> M1["New MQTT In: configured JSON topic"]
+    M1 --> F["New validation Function: two outputs"]
+    F -->|"Output 1: JSON cpu_temp_c to scalar"| T1["Same scalar entry and conversions: original topic/type"]
+    T1 --> W1["Same InfluxDB temperature writer: same series/type"]
+    F -->|"Output 2: CPU and RAM with sampled_at"| I1["New influxdb batch: host_metrics_v1 without cpu_temp_c"]
+    F -.->|"node.error event"| C1["Dedicated Catch"]
+    C1 --> D1["Rejected-message Debug"]
+    OLD["Old MQTT In retained for rollback: no writer connection"]
+```
+
+Text connections: new producer -> same broker -> new MQTT In -> validation
+Function. **Temperature mapping:** JSON `cpu_temp_c` -> scalar in the confirmed
+entry-node type -> the existing scalar/conversion chain -> existing InfluxDB
+writer. Bucket, measurement, field, tag keys/values and stored value type remain
+unchanged. Output 2 -> a new `influxdb batch` node using the
+existing InfluxDB connection and the original `sampled_at` point time.
+Do **not** add `cpu_temp_c` to `host_metrics_v1`: temperature stays exclusively
+in its historical series.
+The Function's error event goes to a scoped Catch -> Debug; this is **not**
+a third Function output.
+
+The old MQTT In is kept, but disabled or with its temperature-chain wire removed
+after cutover. Never connect both old and new routes to that chain at once.
+No historical bucket, measurement, field, tag or field type is changed.
+
+Follow the [manual editor instructions](./integrations/README.md#recreate-the-flow-manually-in-the-editor)
+to add nodes individually, initialize the four flow-context values, reuse the
+broker/database configuration nodes, inspect rejects and check millisecond
+timestamps. Do not import a template or replace the complete existing flow.
+
+Acceptance requires new temperature points to appear with the **current Grafana
+temperature query unchanged**, in the same series and without double writes.
+The real mapping is not confirmed here: **Scout must confirm it before deploy**.
+See the [acceptance checks](./integrations/README.md#acceptance-checks-before-deployment).
+
+The [integration guide](./integrations/README.md) covers the two-output Node-RED
+adapter, historical temperature writer, host-metrics mapping, Flux queries and
+cutover/rollback without duplicate writes. Historical temperature measurement,
+field, tags and type must be inventoried before activation.
+The Node-RED adapter fails closed until its legacy route and scalar type are
+explicitly configured. It does not invent a temperature measurement or move
+temperature into the new host measurement.
+
+The InfluxDB node's end-to-end millisecond timestamp mapping remains a check for
+Scout. No real Node-RED, InfluxDB, Grafana, Docker or Pi service was changed.
+No InfluxDB migration or Telegraf installation is involved.
+
+## Offline tests
+
+From this worktree, with the pinned dependencies available:
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
+node --test tests/test_node_red.cjs
+git diff --check
+```
+
+Python tests use synthetic snapshots, clocks, configuration files and mock
+sensors/MQTT clients. They do not start the producer, open the real Pi JSON,
+contact a broker or read container `/proc` as host evidence. They cover one
+complete publish per valid sample, default/custom cadence, first sample/reset,
+invalid reads, zero keepalive, paths from another directory, bounded in-flight
+messages, loss/reconnect without replay, and normal/forced shutdown.
+
+Node.js tests use its built-in runner (18+; 22 exercised). They check exact
+schema, retained/invalid input rejection, both routes, synthetic legacy type/
+mapping preservation and millisecond `Date` output. They do not verify a running
+InfluxDB node, actual legacy series or database write. Real Pi behavior,
+Flux/Grafana integration and timestamp round-trip remain explicitly unverified.
 
 ## License
 
 Copyright (C) 2022 Alessio Rossini alessior@live.com.
 Distributed under the GNU General Public License, version 3 or later, as
 stated in the script. See [LICENSE](./LICENSE).
-
