@@ -9,6 +9,8 @@ The producer sends only complete JSON on its configured `topic`. On the Pi the
 planned input is `thereds-dev/host-metrics/v1`, with measured `host_id=thereds-dev`.
 The producer does not publish to `thereds-dev/CPU-Temp` as well.
 
+The `v1` suffix is the message schema version (`schema_version`), not the script version; see [Schema version and script version](../README.md#schema-version-and-script-version).
+
 See the [before/after diagrams and text connections](../README.md#node-red-before-and-after).
 
 ## Recreate the flow manually in the editor

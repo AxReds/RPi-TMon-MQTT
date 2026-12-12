@@ -97,6 +97,17 @@ the target host without disclosing credentials.
 QoS **0**, retain **false**, on the single `topic` from configuration.
 Exactly these ten keys are sent; this example is entirely synthetic:
 
+### Schema version and script version
+
+The `v1` in the MQTT topic (for example `my-raspberry-pi/host-metrics/v1`) and in
+the InfluxDB measurement `host_metrics_v1` is the version of the message schema,
+published in the JSON as `schema_version`. It is independent of the script
+version (currently v2.0.0). A new script release that keeps the same JSON contract
+keeps publishing on `.../v1`, so the Node-RED flow and the InfluxDB mapping need no
+change. The schema version changes only with an incompatible change to the JSON
+contract, which would require a new topic, a new measurement and a planned
+migration.
+
 ```json
 {
   "schema_version": 1,
@@ -339,6 +350,84 @@ writer. Never leave old/new inputs writing temperature together. See the
 Confirm no old producer remains before `systemctl start`. Do not enable a
 second service alongside the previous launcher. Returning to an older launcher
 is a separate, deliberate migration, not an automatic consequence of uninstall.
+
+### Manual foreground test before systemd
+
+Before installing the unit, you can run the producer in the foreground to watch
+its log and its MQTT messages through an approved client or Node-RED observer.
+First complete the migration checks above: do not run this test alongside an
+existing producer or enable a second temperature-writing route.
+
+Run as the intended non-root service account inside a terminal multiplexer such
+as `tmux`, so the test survives an SSH disconnection. An administrator can install
+`tmux` if needed:
+
+```sh
+sudo apt-get install -y tmux
+```
+
+In the service account's terminal, start the session. Inside it, set `INSTALL_DIR`
+to the absolute release directory prepared earlier and use the private
+configuration path:
+
+```sh
+tmux new -s tmon
+```
+
+```sh
+INSTALL_DIR="/opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG"
+cd "$INSTALL_DIR" && .venv/bin/python RPi-TMon-MQTT.py --config /ABSOLUTE/PATH/TO/PRIVATE/config.json
+```
+
+Detach with Ctrl+B then D, reattach as the same account with
+`tmux attach -t tmon`, and stop with Ctrl+C (clean shutdown, same as SIGTERM).
+
+If SSH drops without `tmux`, the producer may or may not have stopped. Reconnect
+as the same account and find candidates by matching the virtual-environment
+interpreter, rather than a previous producer using system Python:
+
+```sh
+pgrep -af 'venv/bin/python.*RPi-TMon-MQTT[.]py'
+```
+
+This lists candidates only: other releases may also use a virtual environment.
+For each candidate, inspect its owner, full command line and working directory.
+Replace `REPLACE_WITH_VERIFIED_TEST_PID` below with the numeric PID, and confirm
+that interpreter, script/release and `--config` path identify the manual test.
+If anything is uncertain, do not signal it:
+
+```sh
+TEST_PID=REPLACE_WITH_VERIFIED_TEST_PID
+ps -p "$TEST_PID" -o pid=,user=,args=
+readlink -f "/proc/$TEST_PID/cwd"
+```
+
+Stop only that verified test PID, as its owner, after rechecking its identity:
+
+```sh
+kill -TERM "$TEST_PID"
+```
+
+Only if signaling succeeds, wait and check the same PID and candidate list:
+
+```sh
+sleep 20
+ps -p "$TEST_PID" -o pid=,user=,args=
+pgrep -af 'venv/bin/python.*RPi-TMon-MQTT[.]py'
+```
+
+The default `mqtt_shutdown_timeout_seconds` (2 seconds) plus
+`mqtt_connect_timeout_seconds` (5 seconds) totals 7 seconds, so 20 seconds leaves
+margin. This is not a hard shutdown guarantee: DNS or host delays can take
+longer. Review larger configured timeouts and increase the wait when necessary.
+No row from `ps` normally means that PID exited; no `pgrep` matches returns status
+1. Treat inspection errors separately, not as proof of shutdown. If a process
+remains, recheck its identity (PIDs can be reused) and investigate; do not start
+systemd until the test has definitely exited.
+
+Never use `pkill python` or `killall python`: they could stop a previous producer
+and interrupt the historical temperature series. Stop the manual test before
+`systemctl start`, so only one producer runs.
 
 ### Install, start, verify, then enable boot startup
 
