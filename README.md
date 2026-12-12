@@ -1,4 +1,4 @@
-# RPi-TMon-MQTT v2.0.0 (development)
+# RPi-TMon-MQTT v2.0.0
 
 Raspberry-Pi Temperature Monitoring with MQTT integration (RPi-TMon-MQTT)
 Copyright (C) 2022 Alessio Rossini alessior@live.com
@@ -9,10 +9,10 @@ contains CPU temperature, aggregate CPU busy and I/O wait percentages, and RAM.
 There is no second publication to the old scalar temperature topic.
 Python runs directly: no compilation or new application dependencies are needed.
 
-This is a development draft based on `v1.1.0` at
-`a95288ebce6ba7b9909b2796af42525bdfb07038`, not a deployment. Work remains in
-the isolated `feature/host-metrics` worktree. Do not modify or run a second
-producer alongside the checkout used by the active Pi service.
+Version v2.0.0 builds on `v1.1.0` at
+`a95288ebce6ba7b9909b2796af42525bdfb07038`. Complete the host and integration
+checks described below before activation. Never run a second producer alongside
+the existing Raspberry Pi service.
 
 ## Prerequisites and environment
 
@@ -39,7 +39,7 @@ Use the [private service configuration procedure](#private-service-configuration
 below to copy it without overwriting an existing file and give the service
 account exclusive unprivileged read access. Root administrators necessarily
 retain privileged access. Fill in settings privately on the approved host.
-Never copy the Pi's real configuration into this worktree, documentation or logs.
+Never put private configuration in Git, documentation or logs.
 `/config.json` remains ignored by Git; the example is intentionally trackable.
 
 ### Parameters and validation
@@ -60,8 +60,8 @@ Never copy the Pi's real configuration into this worktree, documentation or logs
 | `mqtt_shutdown_timeout_seconds` | Finite JSON number, 0.1..30; normal-disconnect grace | 2 |
 | `log_level` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` | INFO |
 
-Booleans are not accepted as numbers. Unknown settings, including the previous
-draft's `host_metrics_interval_seconds`, are rejected. There is only one cadence
+Booleans are not accepted as numbers. Unknown settings, including the obsolete
+`host_metrics_interval_seconds`, are rejected. There is only one cadence
 and one topic. Optional operational parameters take the defaults shown above;
 the supplied example specifies all of them explicitly.
 
@@ -78,7 +78,7 @@ Without `--config`, the script reads `config.json` beside
 as given. A relative one is resolved against the script's directory, **not**
 the current working directory. There are no fixed installation paths in source.
 
-Examples for a separately authorized test host, using placeholders:
+Examples using placeholder paths; complete the migration checks before starting:
 
 ```sh
 /ABSOLUTE/PROJECT/.venv/bin/python /ABSOLUTE/PROJECT/RPi-TMon-MQTT.py
@@ -89,7 +89,8 @@ Examples for a separately authorized test host, using placeholders:
 Missing, unreadable or invalid configuration causes an error and nonzero exit
 before any client starts. No JSON is created automatically. Error messages show
 only fixed validation reasons/field names, not values, paths or credentials.
-These commands were not run on the Pi or against its broker.
+Before activation, verify configuration paths and service-user permissions on
+the target host without disclosing credentials.
 
 ## Complete JSON contract
 
@@ -159,16 +160,17 @@ socket, then stop the network loop; a blocked outgoing queue must not be
 drained indefinitely. No samples are replayed during shutdown.
 
 OS DNS resolution can exceed the socket timeout and delay the Paho thread's
-termination before a socket exists. Real Pi shutdown timing is not verified;
-review the existing supervisor's stop deadline rather than claiming a hard
-real-time guarantee.
+termination before a socket exists. Real Pi shutdown timing remains unverified:
+check it before activation, including blocked transport and DNS delays. Review
+the existing supervisor's stop deadline rather than assuming a hard real-time
+guarantee.
 
 ## Managing the systemd service
 
-All commands in this section are **instructions for an authorized installer**,
-not operations performed by this documentation update. Automatic startup is
+All commands in this section are **instructions for an authorized installer**.
+Complete the checks before activating the service. Automatic startup is
 documented only through systemd. Identify the current launcher first; never
-run two producers. This development draft is not itself a published release.
+run two producers.
 
 Use the existing [unit template](./integrations/systemd/rpi-tmon-mqtt.service);
 edit a separate installation copy, not the repository's example.
@@ -188,7 +190,7 @@ sudo apt-get install python3 python3-venv python3-pip git
 
 From a trusted source checkout, choose an **existing reviewed release tag**
 containing the script, requirements, configuration example and unit template.
-Do not create a tag or use the mounted active checkout for these preparations.
+Do not use the running installation's source directory for these preparations.
 The following Bash example exports that tag into a new directory and installs
 dependencies only in that release's environment:
 
@@ -530,7 +532,12 @@ Uninstalling the service does not authorize or automatically restore an older
 startup method. Any such return requires a separate reviewed migration with
 the matching Node-RED input and no second producer.
 
-## Integration drafts
+## Integration checks before activation
+
+The integration instructions describe a proposed configuration, not a verified
+live installation. Before activation, confirm sensor access, host CPU/RAM
+collection and shutdown timing on the Raspberry Pi, then check the database
+mapping and timestamp precision below.
 
 ### Node-RED before and after
 
@@ -584,7 +591,8 @@ timestamps. Do not import a template or replace the complete existing flow.
 
 Acceptance requires new temperature points to appear with the **current Grafana
 temperature query unchanged**, in the same series and without double writes.
-The real mapping is not confirmed here: **Scout must confirm it before deploy**.
+The real mapping remains unverified: **confirm it on the target installation
+before activation**.
 See the [acceptance checks](./integrations/README.md#acceptance-checks-before-deployment).
 
 The [integration guide](./integrations/README.md) covers the two-output Node-RED
@@ -595,13 +603,15 @@ The Node-RED adapter fails closed until its legacy route and scalar type are
 explicitly configured. It does not invent a temperature measurement or move
 temperature into the new host measurement.
 
-The InfluxDB node's end-to-end millisecond timestamp mapping remains a check for
-Scout. No real Node-RED, InfluxDB, Grafana, Docker or Pi service was changed.
+Before activation, verify the installed InfluxDB node's API/precision and the
+end-to-end millisecond timestamp mapping using an approved isolated test
+destination. This real integration remains unverified; synthetic tests are not
+evidence of database delivery.
 No InfluxDB migration or Telegraf installation is involved.
 
 ## Offline tests
 
-From this worktree, with the pinned dependencies available:
+From the project directory, with the pinned dependencies available:
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
@@ -619,8 +629,9 @@ messages, loss/reconnect without replay, and normal/forced shutdown.
 Node.js tests use its built-in runner (18+; 22 exercised). They check exact
 schema, retained/invalid input rejection, both routes, synthetic legacy type/
 mapping preservation and millisecond `Date` output. They do not verify a running
-InfluxDB node, actual legacy series or database write. Real Pi behavior,
-Flux/Grafana integration and timestamp round-trip remain explicitly unverified.
+InfluxDB node, actual legacy series or database write. Before activation, verify
+real Pi behavior, Flux/Grafana integration and the timestamp round-trip; these
+remain unverified by the offline tests.
 
 ## License
 
