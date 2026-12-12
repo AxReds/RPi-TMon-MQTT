@@ -1,4 +1,4 @@
-# RPi-TMon-MQTT v1.2.0 (development)
+# RPi-TMon-MQTT v2.0.0 (development)
 
 Raspberry-Pi Temperature Monitoring with MQTT integration (RPi-TMon-MQTT)
 Copyright (C) 2022 Alessio Rossini alessior@live.com
