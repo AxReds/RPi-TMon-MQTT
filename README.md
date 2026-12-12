@@ -97,6 +97,17 @@ the target host without disclosing credentials.
 QoS **0**, retain **false**, on the single `topic` from configuration.
 Exactly these ten keys are sent; this example is entirely synthetic:
 
+### Schema version and script version
+
+The `v1` in the MQTT topic (for example `my-raspberry-pi/host-metrics/v1`) and in
+the InfluxDB measurement `host_metrics_v1` is the version of the message schema,
+published in the JSON as `schema_version`. It is independent of the script
+version (currently v2.0.0). A new script release that keeps the same JSON contract
+keeps publishing on `.../v1`, so the Node-RED flow and the InfluxDB mapping need no
+change. The schema version changes only with an incompatible change to the JSON
+contract, which would require a new topic, a new measurement and a planned
+migration.
+
 ```json
 {
   "schema_version": 1,
