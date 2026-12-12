@@ -1,2 +1,2 @@
-paho.mqtt.client==1.4.0
-RPi.GPIO==0.7.0
+paho-mqtt==2.1.0
+gpiozero==2.0.1

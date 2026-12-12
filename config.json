@@ -1,9 +1,0 @@
-{
-    "username":"YOUR_USER",
-    "password":"YOUR_PASSWORD",
-    "server": "SERVERNAME_OR_IPADDRESS",
-    "port": 1883,
-    "timeout": 60,
-    "topic": "RPi-TMon-MQTT/CPU-Temp"
-}
-  

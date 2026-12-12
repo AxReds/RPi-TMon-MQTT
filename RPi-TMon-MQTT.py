@@ -1,4 +1,4 @@
-#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v1.0.
+#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v1.1.0.
 #Copyright (C) 2020 Alessio Rossini <alessior@live.com>
 #Original source code available at https://github.com/AxReds/RPi-TMon-MQTT
 
@@ -34,8 +34,13 @@ def CPUTempF():
     return(float(cpuTemp.temperature))
 #
 # Define function on_connect for MQTT connection
-def on_connect(client, userdata, flags, rc) :
+#def on_connect(client, userdata, flags, rc) :
+#    print("Process started and exited with code: " + str(rc))
+#
+# Define function on_connect for MQTT connection
+def on_connect(client, userdata, flags, rc, properties):
     print("Process started and exited with code: " + str(rc))
+
 
 #Initialize setup KO
 set_up_ok=False
@@ -80,7 +85,8 @@ else:
 if set_up_ok:
     try:
         # instantiate paho MQTT client
-        client = mqtt.Client()
+        #client = mqtt.Client()
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 
         #set username and password
         client.username_pw_set(username, password)
