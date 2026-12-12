@@ -1,0 +1,480 @@
+import importlib.util
+import json
+import os
+import signal
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+
+from host_metrics import HostMetricsCollector
+from test_host_metrics import INSTANT, MEMORY, stat
+
+
+SPEC = importlib.util.spec_from_file_location(
+    "monitor", Path(__file__).resolve().parents[1] / "RPi-TMon-MQTT.py"
+)
+monitor = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = monitor
+SPEC.loader.exec_module(monitor)
+
+CONFIG = {
+    "username": "TEST_USERNAME", "password": "TEST_PASSWORD",
+    "server": "broker.invalid", "port": 1883, "timeout": 60,
+    "topic": "test-host/host-metrics/v1", "host_id": "test-host",
+}
+SAMPLE = {
+    "schema_version": 1, "host": "test-host",
+    "sampled_at": "2026-12-12T02:00:00.123Z",
+    "cpu_temp_c": 47.2, "cpu_busy_pct": 70.0, "cpu_iowait_pct": 10.0,
+    "ram_total_bytes": 1024000, "ram_available_bytes": 256000,
+    "ram_used_bytes": 768000, "ram_used_pct": 75.0,
+}
+
+
+class FakeInfo:
+    def __init__(self, rc=0, published=False):
+        self.rc = rc
+        self.published = published
+
+    def is_published(self):
+        if self.rc != 0:
+            raise RuntimeError("synthetic lost message")
+        return self.published
+
+
+class FakeClient:
+    def __init__(self, clock=None, blocked=False):
+        self.clock = clock or SimpleNamespace(now=0)
+        self.blocked = blocked
+        self.messages = []
+        self.infos = []
+        self.result = 0
+        self.start_result = 0
+        self.disconnect = Mock(side_effect=self.normal_disconnect)
+        self.loop_stop = Mock()
+        self.socket = Mock(return_value=None)
+        self.username_pw_set = Mock()
+        self.max_queued_messages_set = Mock()
+        self.reconnect_delay_set = Mock()
+        self.connect_async = Mock()
+
+    def reconnect(self, failed=False):
+        self.on_connect(self, None, {}, SimpleNamespace(is_failure=failed), None)
+
+    def loop_start(self):
+        if self.start_result == 0:
+            self.reconnect()
+        return self.start_result
+
+    def publish(self, topic, payload, qos, retain):
+        self.messages.append((self.clock.now, topic, payload, qos, retain))
+        info = FakeInfo(self.result, not self.blocked)
+        self.infos.append(info)
+        return info
+
+    def lose_connection(self):
+        self.on_disconnect(self, None, {}, "synthetic disconnect", None)
+
+    def normal_disconnect(self):
+        self.on_disconnect(self, None, {}, "normal", None)
+        return 0
+
+
+class FakeClock:
+    def __init__(self, duration, events=None):
+        self.now = 0.0
+        self.duration = duration
+        self.stopped = False
+        self.events = dict(events or {})
+
+    def monotonic(self):
+        return self.now
+
+    def is_set(self):
+        return self.stopped
+
+    def set(self):
+        self.stopped = True
+
+    def wait(self, delay):
+        target = min(self.now + delay, self.duration)
+        if self.events:
+            target = min(target, min(self.events))
+        self.now = target
+        if target in self.events:
+            self.events.pop(target)()
+        if self.now >= self.duration:
+            self.set()
+        return self.stopped
+
+
+class SettingsTests(unittest.TestCase):
+    def test_defaults_custom_operational_parameters_and_zero_keepalive(self):
+        settings = monitor.Settings.from_mapping({**CONFIG, "timeout": 0})
+        self.assertEqual(settings.timeout, 0)
+        self.assertEqual(settings.sample_interval_seconds, 2)
+        custom = {
+            **CONFIG, "sample_interval_seconds": 3.5, "mqtt_connect_timeout_seconds": 7,
+            "mqtt_reconnect_min_seconds": 2, "mqtt_reconnect_max_seconds": 12,
+            "mqtt_max_pending_messages": 2, "mqtt_shutdown_timeout_seconds": 0.5,
+            "log_level": "DEBUG",
+        }
+        settings = monitor.Settings.from_mapping(custom)
+        for key in custom:
+            self.assertEqual(getattr(settings, key), custom[key])
+        self.assertNotEqual(settings.server, settings.host_id)
+
+    def test_invalid_types_limits_backoff_and_obsolete_options(self):
+        for key in ("sample_interval_seconds", "mqtt_connect_timeout_seconds",
+                    "mqtt_shutdown_timeout_seconds"):
+            for value in (None, True, 0, -1, "2", float("inf"), float("nan"), 10**1000):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    monitor.Settings.from_mapping({**CONFIG, key: value})
+        for change in (
+            {"port": 0}, {"port": 65536}, {"port": "1883"}, {"timeout": -1},
+            {"timeout": 65536}, {"timeout": True}, {"server": ""}, {"topic": "bad/#"},
+            {"username": None}, {"host_id": ""}, {"host_id": "bad host"},
+            {"host_id": "x" * 256}, {"log_level": "NO_LEVEL"},
+            {"mqtt_reconnect_min_seconds": 2, "mqtt_reconnect_max_seconds": 1},
+            {"mqtt_reconnect_min_seconds": 0}, {"mqtt_reconnect_max_seconds": 3601},
+            {"mqtt_reconnect_min_seconds": 1.5}, {"mqtt_max_pending_messages": 0},
+            {"mqtt_max_pending_messages": 1025}, {"mqtt_max_pending_messages": True},
+            {"sample_interval_seconds": 3601}, {"mqtt_connect_timeout_seconds": 121},
+            {"mqtt_shutdown_timeout_seconds": 31}, {"host_metrics_interval_seconds": 10},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                monitor.Settings.from_mapping({**CONFIG, **change})
+
+    def test_configuration_paths_ignore_current_working_directory(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            root = Path(directory).resolve()
+            app = root / "app"
+            other = root / "other"
+            app.mkdir()
+            other.mkdir()
+            script = app / "monitor.py"
+            for name in ("config.json", "custom.json"):
+                (app / name).write_text(json.dumps(CONFIG))
+            original = Path.cwd()
+            try:
+                os.chdir(other)
+                for argument in (None, "custom.json", str(app / "custom.json")):
+                    settings = monitor.load_settings(argument, script)
+                    self.assertEqual(settings.host_id, CONFIG["host_id"])
+                self.assertEqual(monitor.resolve_config_path(None, script), app / "config.json")
+                self.assertEqual(monitor.resolve_config_path("../app/custom.json", script),
+                                 app / "../app/custom.json")
+                self.assertFalse((other / "config.json").exists())
+            finally:
+                os.chdir(original)
+
+    def test_missing_unreadable_or_invalid_config_errors_never_expose_values(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            script = Path(directory).resolve() / "monitor.py"
+            path = script.with_name("config.json")
+            with self.assertRaisesRegex(ValueError, "missing, unreadable or invalid"):
+                monitor.load_settings(None, script)
+            self.assertFalse(path.exists())
+            marker = "synthetic-private-value"
+            for text in (marker + " broken JSON",
+                         json.dumps({**CONFIG, "log_level": marker}),
+                         json.dumps({**CONFIG, marker: "unexpected key"})):
+                path.write_text(text)
+                with self.assertRaises(ValueError) as caught:
+                    monitor.load_settings(None, script)
+                self.assertNotIn(marker, str(caught.exception))
+            with patch.object(Path, "open", side_effect=PermissionError(marker)):
+                with self.assertRaises(ValueError) as caught:
+                    monitor.load_settings(None, script)
+            self.assertNotIn(marker, str(caught.exception))
+
+
+class PublisherTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = monitor.Settings.from_mapping({
+            **CONFIG, "mqtt_max_pending_messages": 2,
+            "mqtt_reconnect_min_seconds": 2, "mqtt_reconnect_max_seconds": 12,
+            "mqtt_connect_timeout_seconds": 7, "mqtt_shutdown_timeout_seconds": 0.5,
+        })
+        self.client = FakeClient(blocked=True)
+        self.publisher = monitor.MqttPublisher(self.client, self.settings)
+
+    def test_async_connection_uses_configured_backoff_limits_and_zero_keepalive(self):
+        self.client.reconnect_delay_set.assert_called_once_with(min_delay=2, max_delay=12)
+        self.client.max_queued_messages_set.assert_called_once_with(2)
+        self.assertEqual(self.client.connect_timeout, 7)
+        settings = monitor.Settings.from_mapping({**CONFIG, "timeout": 0})
+        publisher = monitor.MqttPublisher(self.client, settings)
+        publisher.start()
+        self.client.connect_async.assert_called_once_with(CONFIG["server"], 1883, 0)
+        self.client.reconnect_delay_set.assert_called_with(min_delay=1, max_delay=60)
+        self.client.max_queued_messages_set.assert_called_with(4)
+        self.assertEqual(self.client.connect_timeout, settings.mqtt_connect_timeout_seconds)
+        publisher.stop()
+
+    def test_saturated_transport_bounds_only_in_flight_and_drops_without_replay(self):
+        self.publisher.start()
+        with self.assertLogs("monitor", level="WARNING"):
+            accepted = [self.publisher.publish(str(index)) for index in range(20)]
+        self.assertEqual(accepted.count(True), 2)
+        self.assertEqual([message[2] for message in self.client.messages], ["0", "1"])
+        self.assertTrue(all(message[1] == CONFIG["topic"] and message[3:] == (0, False)
+                            for message in self.client.messages))
+        self.client.infos[0].published = True
+        self.assertTrue(self.publisher.publish("fresh"))
+        self.assertEqual([message[2] for message in self.client.messages], ["0", "1", "fresh"])
+        self.publisher.stop()
+
+    def test_lost_in_flight_message_does_not_stop_monitor_or_consume_slot(self):
+        self.publisher.start()
+        self.publisher.publish("lost")
+        self.client.infos[0].rc = monitor.mqtt.MQTT_ERR_CONN_LOST
+        with self.assertLogs("monitor", level="WARNING") as logs:
+            self.assertTrue(self.publisher.publish("fresh"))
+        self.assertIn("in-flight sample lost", logs.output[0])
+        self.assertEqual([message[2] for message in self.client.messages], ["lost", "fresh"])
+        self.publisher.stop()
+
+    def test_completion_race_runtime_error_is_logged_not_fatal(self):
+        self.publisher.start()
+        self.publisher.publish("lost")
+        self.client.infos[0].is_published = Mock(side_effect=RuntimeError("lost during check"))
+        with self.assertLogs("monitor", level="WARNING"):
+            self.assertTrue(self.publisher.publish("fresh"))
+        self.publisher.stop()
+
+    def test_disconnected_refused_and_reconnected_samples_are_not_replayed(self):
+        with self.assertLogs("monitor", level="WARNING"):
+            self.assertFalse(self.publisher.publish("offline"))
+            self.publisher.on_connect_fail(self.client, None)
+            self.client.reconnect(failed=True)
+            self.assertFalse(self.publisher.publish("refused"))
+        self.publisher.start()
+        self.assertTrue(self.publisher.publish("before"))
+        with self.assertLogs("monitor", level="WARNING"):
+            self.client.lose_connection()
+            self.assertFalse(self.publisher.publish("discarded"))
+            self.client.reconnect()
+        self.assertTrue(self.publisher.publish("fresh"))
+        self.assertEqual([message[2] for message in self.client.messages], ["before", "fresh"])
+        self.publisher.stop()
+
+    def test_rejected_or_failed_send_is_logged_without_consuming_pending_capacity(self):
+        self.publisher.start()
+        self.client.result = monitor.mqtt.MQTT_ERR_NO_CONN
+        with self.assertLogs("monitor", level="WARNING"):
+            for _ in range(10):
+                self.assertFalse(self.publisher.publish("not queued"))
+        self.client.result = 0
+        self.assertTrue(self.publisher.publish("fresh"))
+        self.client.publish = Mock(side_effect=OSError("synthetic socket failure"))
+        with self.assertLogs("monitor", level="ERROR") as logs:
+            self.assertFalse(self.publisher.publish("failed"))
+        self.assertIn("MQTT: publish failed", logs.output[0])
+        self.publisher.stop()
+
+    def test_normal_shutdown_waits_for_callback_without_forcing_transport(self):
+        self.publisher.start()
+        transport = SimpleNamespace(shutdown=Mock())
+        self.client.socket.return_value = transport
+        with patch.object(self.publisher._disconnected, "wait", wraps=
+                          self.publisher._disconnected.wait) as wait:
+            self.publisher.stop()
+        wait.assert_called_once_with(0.5)
+        transport.shutdown.assert_not_called()
+        self.client.disconnect.assert_called_once()
+        self.client.loop_stop.assert_called_once()
+        with self.assertLogs("monitor", level="WARNING"):
+            self.assertFalse(self.publisher.publish("after stop"))
+
+    def test_blocked_shutdown_waits_grace_then_interrupts_transport_before_join(self):
+        self.publisher.start()
+        for _ in range(2):
+            self.publisher.publish("pending")
+        transport = SimpleNamespace(shutdown=Mock())
+        self.client.socket.return_value = transport
+        self.client.disconnect.side_effect = None
+        self.client.disconnect.return_value = 0
+        self.client.loop_stop.side_effect = lambda: transport.shutdown.assert_called_once_with(
+            monitor.socket.SHUT_RDWR
+        )
+
+        def grace_expires(timeout):
+            self.client.disconnect.assert_called_once()
+            transport.shutdown.assert_not_called()
+            return False
+
+        with patch.object(self.publisher._disconnected, "wait", side_effect=grace_expires) as wait:
+            with self.assertLogs("monitor", level="WARNING"):
+                self.publisher.stop()
+        wait.assert_called_once_with(0.5)
+        self.client.loop_stop.assert_called_once()
+
+    def test_disconnect_failure_and_closed_socket_still_stop_network_loop(self):
+        self.client.disconnect.side_effect = OSError("synthetic disconnect failure")
+        self.client.socket.return_value = SimpleNamespace(
+            shutdown=Mock(side_effect=OSError("synthetic closed socket"))
+        )
+        with self.assertLogs("monitor", level="WARNING"):
+            self.publisher.stop()
+        self.client.loop_stop.assert_called_once()
+
+
+class IntegrationTests(unittest.TestCase):
+    def run_monitor(self, interval=2, duration=7, events=None, temperature_reader=None):
+        clock = FakeClock(duration)
+        settings = monitor.Settings.from_mapping({**CONFIG, "sample_interval_seconds": interval})
+        client = FakeClient(clock)
+        publisher = monitor.MqttPublisher(client, settings)
+        if events:
+            clock.events = events(client)
+
+        def read_text(path):
+            if path == "/proc/stat":
+                ticks = int(clock.now * 10)
+                return stat((ticks * 7, 0, 0, ticks * 2, ticks, 0, 0, 0, ticks * 3, 0))
+            if path == "/proc/meminfo":
+                return MEMORY
+            self.fail("unexpected path")
+
+        reader = temperature_reader or Mock(return_value=47.2)
+        collector = HostMetricsCollector(
+            settings.host_id, reader, read_text=read_text,
+            utcnow=lambda: INSTANT + timedelta(seconds=clock.now),
+        )
+        monitor.Monitor(publisher, collector, settings, clock.monotonic).run(clock)
+        return client, reader
+
+    def test_one_complete_json_per_valid_sample_default_two_second_cadence(self):
+        client, reader = self.run_monitor()
+        self.assertEqual([message[0] for message in client.messages], [2, 4, 6])
+        self.assertEqual(reader.call_count, 4)
+        for at, topic, payload, qos, retain in client.messages:
+            self.assertEqual(topic, CONFIG["topic"])
+            self.assertEqual((qos, retain), (0, False))
+            self.assertEqual(json.loads(payload), {
+                "schema_version": 1, "host": CONFIG["host_id"],
+                "sampled_at": f"2026-12-12T02:00:0{int(at)}.123Z",
+                "cpu_temp_c": 47.2, "cpu_busy_pct": 70.0, "cpu_iowait_pct": 10.0,
+                "ram_total_bytes": 1024000, "ram_available_bytes": 256000,
+                "ram_used_bytes": 768000, "ram_used_pct": 75.0,
+            })
+        client.disconnect.assert_called_once()
+        client.loop_stop.assert_called_once()
+
+    def test_configurable_single_cadence(self):
+        client, _ = self.run_monitor(interval=3.5, duration=11)
+        self.assertEqual([message[0] for message in client.messages], [3.5, 7, 10.5])
+
+    def test_outage_discards_whole_samples_then_resumes_without_replay(self):
+        with self.assertLogs("monitor", level="WARNING"):
+            client, _ = self.run_monitor(
+                duration=11, events=lambda client: {3: client.lose_connection, 7: client.reconnect}
+            )
+        self.assertEqual([message[0] for message in client.messages], [2, 8, 10])
+        self.assertEqual(json.loads(client.messages[1][2])["sampled_at"],
+                         "2026-12-12T02:00:08.123Z")
+
+    def test_sensor_failure_never_publishes_partial_sample(self):
+        reader = Mock(side_effect=[47.2, OSError("synthetic sensor failure"), 48.0, 49.0])
+        with self.assertLogs("host_metrics", level="ERROR"):
+            client, _ = self.run_monitor(temperature_reader=reader)
+        self.assertEqual([message[0] for message in client.messages], [4, 6])
+        self.assertEqual(json.loads(client.messages[0][2])["cpu_temp_c"], 48.0)
+
+    def test_lost_message_during_monitoring_does_not_trigger_shutdown_or_replay(self):
+        def events(client):
+            client.blocked = True
+
+            def lose_in_flight():
+                client.infos[0].rc = monitor.mqtt.MQTT_ERR_CONN_LOST
+
+            return {3: lose_in_flight}
+
+        with self.assertLogs("monitor", level="WARNING") as logs:
+            client, _ = self.run_monitor(events=events)
+        self.assertTrue(any("in-flight sample lost" in line for line in logs.output))
+        self.assertEqual([message[0] for message in client.messages], [2, 4, 6])
+        client.loop_stop.assert_called_once()
+
+    def test_stalled_collection_skips_ticks_and_keeps_measurement_timestamp(self):
+        clock = FakeClock(12)
+        settings = monitor.Settings.from_mapping(CONFIG)
+        client = FakeClient(clock)
+        publisher = monitor.MqttPublisher(client, settings)
+        collector = Mock()
+        measured_at = "2026-12-12T02:00:00.123Z"
+        calls = []
+
+        def collect():
+            calls.append(clock.now)
+            timestamp = (INSTANT + timedelta(seconds=clock.now)).isoformat(
+                timespec="milliseconds"
+            ).replace("+00:00", "Z")
+            if len(calls) == 1:
+                clock.now += 7
+            return {**SAMPLE, "sampled_at": timestamp}
+
+        collector.collect.side_effect = collect
+        monitor.Monitor(publisher, collector, settings, clock.monotonic).run(clock)
+        self.assertEqual(calls, [0, 8, 10])
+        self.assertEqual(client.messages[0][0], 7)
+        self.assertEqual(json.loads(client.messages[0][2])["sampled_at"], measured_at)
+
+    def test_start_failure_still_stops_network_loop(self):
+        clock = FakeClock(1)
+        client = FakeClient()
+        client.start_result = monitor.mqtt.MQTT_ERR_INVAL
+        settings = monitor.Settings.from_mapping(CONFIG)
+        with self.assertRaises(RuntimeError):
+            monitor.Monitor(monitor.MqttPublisher(client, settings), Mock(), settings,
+                            clock.monotonic).run(clock)
+        client.disconnect.assert_called_once()
+        client.loop_stop.assert_called_once()
+
+    def test_both_signals_stop_running_monitor(self):
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            clock = FakeClock(30)
+            callbacks = {}
+
+            def register(sig, handler):
+                callbacks[sig] = handler
+                return signal.SIG_DFL
+
+            with patch.object(monitor.signal, "signal", side_effect=register):
+                monitor.install_signal_handlers(clock)
+            clock.events = {5: lambda: callbacks[signum](signum, None)}
+            client = FakeClient(clock)
+            settings = monitor.Settings.from_mapping(CONFIG)
+            monitor.Monitor(
+                monitor.MqttPublisher(client, settings),
+                Mock(collect=Mock(return_value=SAMPLE)),
+                settings, clock.monotonic,
+            ).run(clock)
+            self.assertEqual(clock.now, 5)
+            self.assertEqual([message[0] for message in client.messages], [0, 2, 4])
+            client.disconnect.assert_called_once()
+            client.loop_stop.assert_called_once()
+
+    def test_gpiozero_sensor_is_still_used(self):
+        device = MagicMock()
+        device.__enter__.return_value.temperature = 47.2
+        with patch("gpiozero.CPUTemperature", return_value=device) as sensor:
+            self.assertEqual(monitor.CPUTempF(), 47.2)
+        sensor.assert_called_once_with()
+        device.__exit__.assert_called_once()
+
+    def test_gpiozero_error_becomes_a_logged_collection_failure_not_mqtt_failure(self):
+        from gpiozero.exc import GPIOZeroError
+
+        with patch("gpiozero.CPUTemperature", side_effect=GPIOZeroError("synthetic factory")):
+            with self.assertRaisesRegex(RuntimeError, "temperature sensor unavailable"):
+                monitor.CPUTempF()
+
+
+if __name__ == "__main__":
+    unittest.main()

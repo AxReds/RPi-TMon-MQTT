@@ -1,0 +1,18 @@
+[Unit]
+Description=Raspberry Pi host metrics over MQTT
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=REPLACE_WITH_NON_ROOT_USER
+WorkingDirectory=/ABSOLUTE/PATH/TO/PROJECT
+ExecStart=/ABSOLUTE/PATH/TO/PROJECT/.venv/bin/python /ABSOLUTE/PATH/TO/PROJECT/RPi-TMon-MQTT.py --config /ABSOLUTE/PATH/TO/PRIVATE/config.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target

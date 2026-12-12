@@ -1,0 +1,16 @@
+{
+  "username": "your_mqtt_username",
+  "password": "your_mqtt_password",
+  "server": "mqtt.example.invalid",
+  "port": 1883,
+  "timeout": 60,
+  "topic": "my-raspberry-pi/host-metrics/v1",
+  "host_id": "my-raspberry-pi",
+  "sample_interval_seconds": 2,
+  "mqtt_connect_timeout_seconds": 5,
+  "mqtt_reconnect_min_seconds": 1,
+  "mqtt_reconnect_max_seconds": 60,
+  "mqtt_max_pending_messages": 4,
+  "mqtt_shutdown_timeout_seconds": 2,
+  "log_level": "INFO"
+}
