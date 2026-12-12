@@ -1,7 +1,9 @@
 import importlib.util
 import json
 import os
+import select
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -191,6 +193,162 @@ class SettingsTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as caught:
                     monitor.load_settings(None, script)
             self.assertNotIn(marker, str(caught.exception))
+
+
+class SingleInstanceTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.directory.cleanup)
+        self.lock_path = Path(self.directory.name).resolve() / "producer.lock"
+        self.config_path = self.lock_path.with_name("settings.json")
+        self.config_path.write_text(json.dumps(CONFIG))
+        self.arguments = ["--config", str(self.config_path), "--lock-file", str(self.lock_path)]
+
+    def test_second_instance_exits_before_mqtt_creation_or_connection(self):
+        descriptor = monitor.acquire_instance_lock(self.lock_path)
+        try:
+            with patch.object(monitor.mqtt, "Client") as client, \
+                    patch.object(monitor, "other_producers", return_value=[(4321, "python script")]), \
+                    self.assertLogs("monitor", level="ERROR") as logs:
+                result = monitor.main(self.arguments)
+            self.assertEqual(result, monitor.EXIT_INSTANCE_RUNNING)
+            client.assert_not_called()
+            client.return_value.connect_async.assert_not_called()
+            client.return_value.publish.assert_not_called()
+            self.assertIn("another RPi-TMon-MQTT v2 instance is already running", logs.output[0])
+            self.assertIn(str(self.lock_path), logs.output[0])
+            self.assertIn("4321", logs.output[0])
+        finally:
+            os.close(descriptor)
+
+    def test_read_only_nontruncating_lock_releases_on_descriptor_close(self):
+        self.lock_path.write_text("preserve existing contents")
+        descriptor = monitor.acquire_instance_lock(self.lock_path)
+        try:
+            flags = monitor.fcntl.fcntl(descriptor, monitor.fcntl.F_GETFL)
+            self.assertEqual(flags & os.O_ACCMODE, os.O_RDONLY)
+            self.assertFalse(os.get_inheritable(descriptor))
+            self.assertEqual(self.lock_path.read_text(), "preserve existing contents")
+            with self.assertRaises(monitor.InstanceAlreadyRunning):
+                monitor.acquire_instance_lock(self.lock_path)
+        finally:
+            os.close(descriptor)
+        descriptor = monitor.acquire_instance_lock(self.lock_path)
+        os.close(descriptor)
+
+    def test_kernel_releases_lock_after_sigkill_without_deleting_file(self):
+        script = str(Path(monitor.__file__).resolve())
+        code = (
+            "import runpy, sys; "
+            "module = runpy.run_path(sys.argv[1]); "
+            "fd = module['acquire_instance_lock'](sys.argv[2]); "
+            "print('locked', flush=True); sys.stdin.readline()"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", code, script, str(self.lock_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as process:
+            try:
+                ready, _, _ = select.select([process.stdout], [], [], 5)
+                self.assertTrue(ready, "lock helper did not become ready")
+                self.assertEqual(process.stdout.readline().strip(), "locked")
+                with self.assertRaises(monitor.InstanceAlreadyRunning):
+                    monitor.acquire_instance_lock(self.lock_path)
+                process.kill()
+                self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+                self.assertTrue(self.lock_path.exists())
+                descriptor = monitor.acquire_instance_lock(self.lock_path)
+                os.close(descriptor)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def test_symlink_missing_directory_and_permissions_fail_before_mqtt(self):
+        target = self.lock_path.with_name("target")
+        target.write_text("do not modify")
+        self.lock_path.symlink_to(target)
+        for path in (self.lock_path, self.lock_path.parent / "missing" / "producer.lock"):
+            with self.subTest(path=path), patch.object(monitor.mqtt, "Client") as client, \
+                    self.assertLogs("monitor", level="ERROR") as logs:
+                result = monitor.main(["--config", str(self.config_path), "--lock-file", str(path)])
+            self.assertEqual(result, 1)
+            self.assertIn("cannot open/acquire lock", logs.output[0])
+            self.assertIn(str(path), logs.output[0])
+            client.assert_not_called()
+        self.assertEqual(target.read_text(), "do not modify")
+        with patch.object(monitor.os, "open", side_effect=PermissionError("synthetic denial")), \
+                patch.object(monitor.mqtt, "Client") as client, \
+                self.assertLogs("monitor", level="ERROR") as logs:
+            self.assertEqual(monitor.main(self.arguments), 1)
+        self.assertIn("synthetic denial", logs.output[0])
+        client.assert_not_called()
+
+    def test_configuration_validation_precedes_lock_acquisition(self):
+        self.config_path.write_text(json.dumps({**CONFIG, "lock_file": str(self.lock_path)}))
+        with patch.object(monitor, "acquire_instance_lock") as acquire, \
+                patch.object(monitor.mqtt, "Client") as client, \
+                self.assertLogs("monitor", level="ERROR"):
+            self.assertEqual(monitor.main(self.arguments), 1)
+        acquire.assert_not_called()
+        client.assert_not_called()
+
+    def test_flock_contention_and_io_errors_close_descriptor_and_stop_startup(self):
+        for error_number, expected in (
+            (monitor.errno.EACCES, monitor.EXIT_INSTANCE_RUNNING),
+            (monitor.errno.EIO, 1),
+        ):
+            with self.subTest(errno=error_number), \
+                    patch.object(monitor.fcntl, "flock",
+                                 side_effect=OSError(error_number, "synthetic flock error")), \
+                    patch.object(monitor.os, "close", wraps=os.close) as close, \
+                    patch.object(monitor, "other_producers", return_value=[]), \
+                    patch.object(monitor.mqtt, "Client") as client, \
+                    self.assertLogs("monitor", level="ERROR") as logs:
+                self.assertEqual(monitor.main(self.arguments), expected)
+            close.assert_called_once()
+            client.assert_not_called()
+            expected_message = ("already running" if expected == monitor.EXIT_INSTANCE_RUNNING
+                                else "synthetic flock error")
+            self.assertIn(expected_message, logs.output[0])
+
+    def test_legacy_process_only_warns_and_lock_remains_held_during_monitoring(self):
+        own_pid = os.getpid()
+        entries = [Path("/proc") / str(pid) for pid in (own_pid, 4321, 4322, 4323, 4324)]
+        command = b"/usr/bin/python3\0/LEGACY/PROJECT/RPi-TMon-MQTT.py\0"
+        reads = [command, PermissionError("denied"), FileNotFoundError("exited"),
+                 b"sh\0-c\0echo RPi-TMon-MQTT.py\0"]
+        client = FakeClient()
+
+        def run(stop_event):
+            with self.assertRaises(monitor.InstanceAlreadyRunning):
+                monitor.acquire_instance_lock(self.lock_path)
+
+        with patch.object(Path, "glob", return_value=entries), \
+                patch.object(Path, "read_bytes", side_effect=reads) as read, \
+                patch.object(monitor.os, "uname", return_value=("", "", "", "", "aarch64")), \
+                patch.object(monitor.mqtt, "Client", return_value=client) as create, \
+                patch.object(monitor.Monitor, "run", side_effect=run), \
+                self.assertLogs("monitor", level="WARNING") as logs:
+            self.assertEqual(monitor.main(self.arguments), 0)
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("WARNING", logs.output[0])
+        self.assertIn("PID 4321", logs.output[0])
+        self.assertIn("/LEGACY/PROJECT/RPi-TMon-MQTT.py", logs.output[0])
+        self.assertIn("startup allowed", logs.output[0])
+        create.assert_called_once()
+        descriptor = monitor.acquire_instance_lock(self.lock_path)
+        os.close(descriptor)
+
+    def test_monitor_failure_still_releases_lock(self):
+        with patch.object(monitor, "other_producers", return_value=[]), \
+                patch.object(monitor.os, "uname", return_value=("", "", "", "", "aarch64")), \
+                patch.object(monitor.mqtt, "Client", side_effect=RuntimeError("synthetic failure")), \
+                self.assertLogs("monitor", level="ERROR"):
+            self.assertEqual(monitor.main(self.arguments), 1)
+        descriptor = monitor.acquire_instance_lock(self.lock_path)
+        os.close(descriptor)
 
 
 class PublisherTests(unittest.TestCase):

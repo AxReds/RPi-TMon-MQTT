@@ -1,4 +1,4 @@
-# RPi-TMon-MQTT v2.0.0
+# RPi-TMon-MQTT v2.0.1
 
 Raspberry-Pi Temperature Monitoring with MQTT integration (RPi-TMon-MQTT)
 Copyright (C) 2022 Alessio Rossini alessior@live.com
@@ -9,10 +9,11 @@ contains CPU temperature, aggregate CPU busy and I/O wait percentages, and RAM.
 There is no second publication to the old scalar temperature topic.
 Python runs directly: no compilation or new application dependencies are needed.
 
-Version v2.0.0 builds on `v1.1.0` at
+Version v2.0.1 builds on `v1.1.0` at
 `a95288ebce6ba7b9909b2796af42525bdfb07038`. Complete the host and integration
-checks described below before activation. Never run a second producer alongside
-the existing Raspberry Pi service.
+checks described below before activation. This compatible patch adds a
+single-instance guard without changing configuration keys or the MQTT schema.
+Never run two producers feeding the same temperature-writing route.
 
 ## Prerequisites and environment
 
@@ -163,6 +164,38 @@ only fixed validation reasons/field names, not values, paths or credentials.
 Before activation, verify configuration paths and service-user permissions on
 the target host without disclosing credentials.
 
+### Single-instance guard
+
+After argument parsing and configuration validation, before creating or
+connecting any MQTT client, the producer takes an exclusive nonblocking
+`fcntl.flock` on `/run/lock/rpi-tmon-mqtt.lock`. This default location is on
+tmpfs and cleared at boot. Use `--lock-file /ABSOLUTE/PATH/TO/producer.lock`
+to override it; there is no corresponding `config.json` key. All v2 instances
+on a host must use the same lock path to prevent duplicate publications.
+
+The file is opened read-only with creation mode `0644` (subject to umask),
+without truncation or following a final symlink. An existing readable file can
+be locked by a different user. Ensure the parent directory permits creation
+and the resulting file is readable by every intended producer account.
+The descriptor remains open throughout execution. Closing it or terminating
+the process, including a crash or SIGKILL, releases the kernel lock. Never
+delete a lock file to bypass contention; no stale-file cleanup is needed.
+
+An occupied lock logs an ERROR with its path and, when visible in `/proc`,
+other producer PIDs, then exits with **75** (`EXIT_INSTANCE_RUNNING`) without
+contacting the broker. Open/create/acquisition errors, including permissions,
+a missing parent or a symlink, log an explicit ERROR and exit with **1**;
+the producer never starts without its lock. The systemd template includes
+`RestartPreventExitStatus=75`, preventing `Restart=on-failure` from repeatedly
+restarting a blocked instance. Stop the lock holder before starting again.
+
+After acquiring the lock, other processes whose command lines contain the
+`RPi-TMon-MQTT.py` script argument are reported with PID and command line at
+WARNING level, but do not block startup. Legacy producers such as v1.1.0 do not
+use this lock; v1 and v2 may intentionally coexist on different topics during
+migration. This warning does not replace checking that only one route writes
+historical temperature.
+
 ## Complete JSON contract
 
 QoS **0**, retain **false**, on the single `topic` from configuration.
@@ -173,7 +206,7 @@ Exactly these ten keys are sent; this example is entirely synthetic:
 The `v1` in the MQTT topic (for example `my-raspberry-pi/host-metrics/v1`) and in
 the InfluxDB measurement `host_metrics_v1` is the version of the message schema,
 published in the JSON as `schema_version`. It is independent of the script
-version (currently v2.0.0). A new script release that keeps the same JSON contract
+version (currently v2.0.1). A new script release that keeps the same JSON contract
 keeps publishing on `.../v1`, so the Node-RED flow and the InfluxDB mapping need no
 change. The schema version changes only with an incompatible change to the JSON
 contract, which would require a new topic, a new measurement and a planned
@@ -513,8 +546,10 @@ staging installation copy.
 Replace the tag placeholder too. Write literal absolute paths, not shell
 variables, into the unit. No virtual-environment activation or trailing `&` is
 needed: `Type=simple` runs Python in the foreground with the selected interpreter.
-Keep the template's `Restart=on-failure`, `RestartSec=5s`,
+Keep the template's `Restart=on-failure`, `RestartPreventExitStatus=75`, `RestartSec=5s`,
 `StartLimitIntervalSec=60s` and `StartLimitBurst=5`.
+Exit 75 means another instance holds the lock and must not trigger a restart
+loop; see [Single-instance guard](#single-instance-guard).
 
 `TimeoutStopSec=15s` is an example to review, not a measured Pi guarantee. It
 must exceed `mqtt_shutdown_timeout_seconds` with margin for connection timeout,
@@ -560,6 +595,12 @@ Before installing the unit, you can run the producer in the foreground to watch
 its log and its MQTT messages through an approved client or Node-RED observer.
 First complete the migration checks above: do not run this test alongside an
 existing producer or enable a second temperature-writing route.
+
+If this v2 service is already active, a manual test using the same lock path
+exits immediately with an ERROR and status 75, without contacting MQTT.
+Conversely, while the manual test holds the lock, the service cannot start and
+does not automatically retry (its unit uses `RestartPreventExitStatus=75`).
+Stop the manual test before explicitly starting the service again.
 
 Run as the intended non-root service account inside a terminal multiplexer such
 as `tmux`, so the test survives an SSH disconnection. An administrator can install
@@ -1126,6 +1167,10 @@ contact a broker or read container `/proc` as host evidence. They cover one
 complete publish per valid sample, default/custom cadence, first sample/reset,
 invalid reads, zero keepalive, paths from another directory, bounded in-flight
 messages, loss/reconnect without replay, and normal/forced shutdown.
+Single-instance tests use temporary lock paths and mocked process listings;
+a helper subprocess verifies kernel lock release on termination. They cover
+contention before MQTT client creation, descriptor lifetime, symlink/unopenable
+paths, and nonblocking warnings for legacy producers.
 
 Node.js tests use its built-in runner (18+; 22 exercised). They check exact
 schema, retained/invalid input rejection, both routes, synthetic legacy type/

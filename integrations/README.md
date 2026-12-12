@@ -344,6 +344,8 @@ That subsection covers private permissions, the optional native gpiozero pin
 factory, stop-deadline sizing and in-place updates. The example specifies:
 
 - `Restart=on-failure`, `RestartSec=5s`;
+- `RestartPreventExitStatus=75` prevents restart loops when another instance
+  holds the producer lock;
 - at most 5 starts within 60 seconds;
 - `TimeoutStopSec=15s` as a **reviewable example**, not a measured guarantee.
 
@@ -352,6 +354,32 @@ only then aborts a stalled transport. Size the supervisor's stop deadline for
 configured connection/grace timeouts and measured Pi/DNS behavior. Ensure the
 non-root account can read the private configuration, sensor and host `/proc`.
 No systemd installation, enablement, daemon reload or start is done here.
+
+### Single-instance guard
+
+The producer locks `/run/lock/rpi-tmon-mqtt.lock` (tmpfs, cleared at boot)
+after configuration validation and before creating or connecting MQTT.
+Override it only with `--lock-file /ABSOLUTE/PATH/TO/producer.lock`, not a new
+configuration key. All v2 producers on a host must share the same lock path.
+The file is opened read-only, without truncation or following a final symlink;
+ensure creation permissions and read access for all intended accounts.
+The open descriptor holds an exclusive nonblocking `fcntl.flock` for the
+process lifetime. Exit, crash or SIGKILL releases it; do not delete the file.
+
+Contention logs ERROR, includes other producer PIDs when visible in `/proc`,
+and exits with **75** (`EXIT_INSTANCE_RUNNING`) before contacting the broker.
+The template's `RestartPreventExitStatus=75` suppresses `Restart=on-failure`
+retries in this case. Other lock errors log ERROR and exit with **1**, never
+starting unprotected.
+Older producers without locks (for example v1.1.0) found in `/proc` are only
+reported at WARNING level with PID and command line after successful
+acquisition; they do not block intentional v1/v2 migration on different topics.
+Still verify that only one route writes historical temperature.
+
+A manual foreground test while this v2 service holds the same lock immediately
+exits with ERROR/status 75. Conversely, the service cannot start until the
+manual test stops; start it explicitly afterward. See
+[Manual foreground test before systemd](../README.md#manual-foreground-test-before-systemd).
 
 For a later authorized operation, with the **actual inventoried unit name**:
 

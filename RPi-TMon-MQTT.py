@@ -1,4 +1,4 @@
-#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v2.0.0.
+#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v2.0.1.
 #Copyright (C) 2020 Alessio Rossini <alessior@live.com>
 #Original source code available at https://github.com/AxReds/RPi-TMon-MQTT
 
@@ -19,10 +19,13 @@
 #
 
 import argparse
+import errno
+import fcntl
 import json
 import logging
 import math
 import os
+import shlex
 import signal
 import socket
 import threading
@@ -36,6 +39,42 @@ from host_metrics import HostMetricsCollector
 
 
 LOG = logging.getLogger(__name__)
+DEFAULT_LOCK_FILE = "/run/lock/rpi-tmon-mqtt.lock"
+EXIT_INSTANCE_RUNNING = 75
+
+
+class InstanceAlreadyRunning(RuntimeError):
+    pass
+
+
+def acquire_instance_lock(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        os.close(descriptor)
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            raise InstanceAlreadyRunning from error
+        raise
+    return descriptor
+
+
+def other_producers():
+    processes = []
+    for entry in Path("/proc").glob("[0-9]*"):
+        if not entry.name.isdecimal() or int(entry.name) == os.getpid():
+            continue
+        try:
+            arguments = [os.fsdecode(arg) for arg in
+                         (entry / "cmdline").read_bytes().split(b"\0") if arg]
+        except (PermissionError, FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as error:
+            LOG.warning("Single-instance guard: cannot inspect PID %s (%s)", entry.name, error)
+            continue
+        if any(Path(arg).name == "RPi-TMon-MQTT.py" for arg in arguments):
+            processes.append((int(entry.name), shlex.join(arguments)))
+    return processes
 
 
 @dataclass(frozen=True)
@@ -307,6 +346,8 @@ def install_signal_handlers(stop_event):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Publish Raspberry Pi host metrics as MQTT JSON.")
     parser.add_argument("--config", help="Absolute path, or path relative to the script directory")
+    parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE,
+                        help="Single-instance lock path (default: %(default)s)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
@@ -315,6 +356,28 @@ def main(argv=None):
         LOG.error("Configuration: %s", error)
         return 1
     logging.getLogger().setLevel(settings.log_level)
+    try:
+        lock_descriptor = acquire_instance_lock(args.lock_file)
+    except InstanceAlreadyRunning:
+        processes = other_producers()
+        LOG.error("another RPi-TMon-MQTT v2 instance is already running (lock %s held); "
+                  "other producer PIDs: %s", args.lock_file,
+                  ", ".join(str(pid) for pid, _ in processes) or "unavailable")
+        return EXIT_INSTANCE_RUNNING
+    except OSError as error:
+        LOG.error("Single-instance guard: cannot open/acquire lock %s: %s",
+                  args.lock_file, error)
+        return 1
+    try:
+        for pid, command in other_producers():
+            LOG.warning("Single-instance guard: another producer found, PID %d: %s; "
+                        "startup allowed (legacy producers may not use a lock)", pid, command)
+        return run_monitor(settings)
+    finally:
+        os.close(lock_descriptor)
+
+
+def run_monitor(settings):
     if os.uname()[4] != "aarch64":
         LOG.error("Collection: Raspberry Pi aarch64 host required")
         return 1
