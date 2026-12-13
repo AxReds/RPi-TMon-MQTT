@@ -1,4 +1,4 @@
-# RPi-TMon-MQTT v2.0.1
+# RPi-TMon-MQTT v2.1.0
 
 Raspberry-Pi Temperature Monitoring with MQTT integration (RPi-TMon-MQTT)
 Copyright (C) 2022 Alessio Rossini alessior@live.com
@@ -9,17 +9,38 @@ contains CPU temperature, aggregate CPU busy and I/O wait percentages, and RAM.
 There is no second publication to the old scalar temperature topic.
 Python runs directly: no compilation or new application dependencies are needed.
 
-Version v2.0.1 builds on `v1.1.0` at
-`a95288ebce6ba7b9909b2796af42525bdfb07038`. Complete the host and integration
-checks described below before activation. This compatible patch adds a
-single-instance guard without changing configuration keys or the MQTT schema.
+Version v2.1.0 follows v2.0.0. Complete the host and integration checks described
+below before activation. This compatible release adds a single-instance guard
+and reads CPU temperature directly from sysfs without changing configuration
+keys or the MQTT schema.
 Never run two producers feeding the same temperature-writing route.
+
+## Release notes
+
+### v2.1.0
+
+- Add a single-instance guard using a nonblocking `flock` lock file. An occupied
+  lock exits with status 75; `RestartPreventExitStatus=75` prevents systemd
+  restart loops. Other lock errors exit with status 1. See
+  [Single-instance guard](#single-instance-guard) for lock lifetime and overrides.
+- Read CPU temperature directly from `/sys/class/thermal/thermal_zone0/temp`,
+  converting `float(content.strip()) / 1000` without additional rounding.
+- Remove the previous temperature-library dependency; only Paho MQTT is needed.
+- Keep the JSON payload, topic and `schema_version` unchanged.
+
+### Upgrading from v2.0.0
+
+The installed unit no longer needs `Environment=GPIOZERO_PIN_FACTORY=native`;
+remove that line from the unit or any drop-in. With system packages, the first
+`ExecStart` argument must be `/usr/bin/python3`; keep the script and private
+configuration paths unchanged. `python3-gpiozero` is no longer required by this
+project, but other software may still use it.
 
 ## Prerequisites and environment
 
 - Raspberry Pi host with a 64-bit OS reporting `aarch64`; the executable checks
   this architecture. Other platforms/architectures are not claimed supported.
-- Access to the CPU temperature sensor via `gpiozero`, and read access to the
+- Read access to `/sys/class/thermal/thermal_zone0/temp`, and to the
   **host's** `/proc/stat` and `/proc/meminfo`. Container metrics are not evidence
   of Raspberry Pi host measurements.
 - Python 3. The verified production host uses Raspberry Pi OS / Debian 13
@@ -28,8 +49,7 @@ Never run two producers feeding the same temperature-writing route.
 - Network access and publish permissions for the configured MQTT broker/topic.
   The script uses plain TCP MQTT; TLS is not configured.
 
-The pins in [requirements.txt](./requirements.txt) remain:
-`paho-mqtt==2.1.0` and `gpiozero==2.0.1`.
+The only pin in [requirements.txt](./requirements.txt) is `paho-mqtt==2.1.0`.
 
 Choose one dependency mode below. The
 [systemd installation guide](#managing-the-systemd-service) supports both modes
@@ -43,18 +63,18 @@ Do not overwrite the source or environment used by a running producer.
 Install the distribution-managed libraries and use `/usr/bin/python3`:
 
 ```sh
-sudo apt install python3-paho-mqtt python3-gpiozero
+sudo apt install python3-paho-mqtt
 ```
 
-On the verified production trixie host, `python3-paho-mqtt` is `2.1.0-1` and
-`python3-gpiozero` is `2.0.1-0+rpt1+trixie`: their upstream versions match the
-`2.1.0` and `2.0.1` pins above. Check the installed and candidate versions on
+On the verified production trixie host, `python3-paho-mqtt` is `2.1.0-1`:
+its upstream version matches the `2.1.0` pin above.
+Check the installed and candidate versions on
 your host and compare their upstream versions with
 [requirements.txt](./requirements.txt); Debian revision suffixes are not Python
 upstream versions:
 
 ```sh
-apt-cache policy python3-paho-mqtt python3-gpiozero
+apt-cache policy python3-paho-mqtt
 ```
 
 The minimum Paho API requirement is `paho-mqtt >= 2.0` for
@@ -93,8 +113,8 @@ installation directory, then run the [offline tests](#offline-tests):
 .venv/bin/pip install -U -r requirements.txt
 ```
 
-The exact pins still constrain Paho and gpiozero; `-U` does not select newer
-versions outside those pins. Adopting different pins requires review and tests.
+The exact pin still constrains Paho; `-U` does not select newer versions outside
+that pin. Adopting a different pin requires review and tests.
 Recreate the `.venv` and reinstall dependencies at every Python minor-version
 change (for example, 3.13 to 3.14); do not reuse the old environment.
 
@@ -206,7 +226,7 @@ Exactly these ten keys are sent; this example is entirely synthetic:
 The `v1` in the MQTT topic (for example `my-raspberry-pi/host-metrics/v1`) and in
 the InfluxDB measurement `host_metrics_v1` is the version of the message schema,
 published in the JSON as `schema_version`. It is independent of the script
-version (currently v2.0.1). A new script release that keeps the same JSON contract
+version (currently v2.1.0). A new script release that keeps the same JSON contract
 keeps publishing on `.../v1`, so the Node-RED flow and the InfluxDB mapping need no
 change. The schema version changes only with an incompatible change to the JSON
 contract, which would require a new topic, a new measurement and a planned
@@ -229,8 +249,9 @@ migration.
 
 - `host` comes from `host_id`. `sampled_at` is the UTC **measurement** time,
   `YYYY-MM-DDTHH:MM:SS.mmmZ`, not transmission or ingestion time.
-- `cpu_temp_c` is a finite numeric temperature in degrees Celsius, using the
-  same `gpiozero.CPUTemperature` sensor.
+- `cpu_temp_c` is a finite numeric temperature in degrees Celsius, read directly
+  from `/sys/class/thermal/thermal_zone0/temp` as millidegrees and divided by
+  1000, without additional rounding.
 - CPU uses delta counters from the aggregate `cpu` row in `/proc/stat`.
   Sum only user, nice, system, idle, iowait, irq, softirq and steal for the
   denominator: guest/guest_nice are already included in user/nice. Busy excludes
@@ -446,14 +467,6 @@ ExecStart=/usr/bin/python3 /home/pi/RPi-TMon-MQTT/RPi-TMon-MQTT.py --config /hom
 
 For virtual-environment mode, replace only the first `ExecStart` argument with
 `/home/pi/RPi-TMon-MQTT/.venv/bin/python`; keep the script and private config paths.
-
-Optionally add the following under `[Service]` when only the CPU temperature
-sensor is needed: it selects gpiozero's native pin factory and eliminates
-`PinFactoryFallback` warnings from probing other factories.
-
-```ini
-Environment=GPIOZERO_PIN_FACTORY=native
-```
 
 Calculate the stop deadline in seconds as
 `TimeoutStopSec = max(15, ceil(mqtt_shutdown_timeout_seconds + mqtt_connect_timeout_seconds + 5))`.
@@ -966,8 +979,8 @@ For an existing installation, first install the apt packages and compare their
 upstream versions with the reviewed release's requirements:
 
 ```sh
-sudo apt install python3-paho-mqtt python3-gpiozero &&
-apt-cache policy python3-paho-mqtt python3-gpiozero
+sudo apt install python3-paho-mqtt &&
+apt-cache policy python3-paho-mqtt
 ```
 
 Stop on installation errors or incompatible versions. Run the offline tests with
@@ -1161,9 +1174,9 @@ node --test tests/test_node_red.cjs
 git diff --check
 ```
 
-Python tests use synthetic snapshots, clocks, configuration files and mock
-sensors/MQTT clients. They do not start the producer, open the real Pi JSON,
-contact a broker or read container `/proc` as host evidence. They cover one
+Python tests use synthetic snapshots, clocks, configuration files, temporary
+temperature files and mock MQTT clients. They do not start the producer, open
+the real Pi JSON, contact a broker or read container `/proc` as host evidence. They cover one
 complete publish per valid sample, default/custom cadence, first sample/reset,
 invalid reads, zero keepalive, paths from another directory, bounded in-flight
 messages, loss/reconnect without replay, and normal/forced shutdown.
@@ -1171,6 +1184,10 @@ Single-instance tests use temporary lock paths and mocked process listings;
 a helper subprocess verifies kernel lock release on termination. They cover
 contention before MQTT client creation, descriptor lifetime, symlink/unopenable
 paths, and nonblocking warnings for legacy producers.
+Temperature tests cover integer/decimal millidegrees, surrounding whitespace,
+missing/unreadable files and non-numeric content, including log/drop/continue
+behavior and CPU baseline preservation. The unreadable-file case is skipped
+with a reason if the test account can bypass file permissions.
 
 Node.js tests use its built-in runner (18+; 22 exercised). They check exact
 schema, retained/invalid input rejection, both routes, synthetic legacy type/

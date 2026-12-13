@@ -340,8 +340,8 @@ selected Python interpreter, script and private `--config`. Use the
 `/var/lib` layout and the
 [single-user home-directory layout](../README.md#single-user-layout-home-directory)
 with `User=pi` and an explicit absolute `--config` in `/home/pi/.config`.
-That subsection covers private permissions, the optional native gpiozero pin
-factory, stop-deadline sizing and in-place updates. The example specifies:
+That subsection covers private permissions, stop-deadline sizing and in-place
+updates. The example specifies:
 
 - `Restart=on-failure`, `RestartSec=5s`;
 - `RestartPreventExitStatus=75` prevents restart loops when another instance

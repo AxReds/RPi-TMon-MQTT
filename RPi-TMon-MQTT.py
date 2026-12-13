@@ -1,4 +1,4 @@
-#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v2.0.1.
+#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v2.1.0.
 #Copyright (C) 2020 Alessio Rossini <alessior@live.com>
 #Original source code available at https://github.com/AxReds/RPi-TMon-MQTT
 
@@ -39,6 +39,7 @@ from host_metrics import HostMetricsCollector
 
 
 LOG = logging.getLogger(__name__)
+CPU_TEMP_SENSOR_FILE = "/sys/class/thermal/thermal_zone0/temp"
 DEFAULT_LOCK_FILE = "/run/lock/rpi-tmon-mqtt.lock"
 EXIT_INSTANCE_RUNNING = 75
 
@@ -170,14 +171,8 @@ def load_settings(config_argument=None, script_path=None):
 
 
 def CPUTempF():
-    from gpiozero import CPUTemperature
-    from gpiozero.exc import GPIOZeroError
-
-    try:
-        with CPUTemperature() as cpu_temp:
-            return float(cpu_temp.temperature)
-    except GPIOZeroError:
-        raise RuntimeError("temperature sensor unavailable") from None
+    content = Path(CPU_TEMP_SENSOR_FILE).read_text()
+    return float(content.strip()) / 1000
 
 
 class MqttPublisher:

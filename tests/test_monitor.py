@@ -10,7 +10,7 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from host_metrics import HostMetricsCollector
 from test_host_metrics import INSTANT, MEMORY, stat
@@ -618,20 +618,99 @@ class IntegrationTests(unittest.TestCase):
             client.disconnect.assert_called_once()
             client.loop_stop.assert_called_once()
 
-    def test_gpiozero_sensor_is_still_used(self):
-        device = MagicMock()
-        device.__enter__.return_value.temperature = 47.2
-        with patch("gpiozero.CPUTemperature", return_value=device) as sensor:
-            self.assertEqual(monitor.CPUTempF(), 47.2)
-        sensor.assert_called_once_with()
-        device.__exit__.assert_called_once()
 
-    def test_gpiozero_error_becomes_a_logged_collection_failure_not_mqtt_failure(self):
-        from gpiozero.exc import GPIOZeroError
+class TemperatureTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.sensor = Path(directory.name) / "temp"
+        sensor_patch = patch.object(monitor, "CPU_TEMP_SENSOR_FILE", self.sensor)
+        sensor_patch.start()
+        self.addCleanup(sensor_patch.stop)
 
-        with patch("gpiozero.CPUTemperature", side_effect=GPIOZeroError("synthetic factory")):
-            with self.assertRaisesRegex(RuntimeError, "temperature sensor unavailable"):
-                monitor.CPUTempF()
+    def test_millidegrees_and_whitespace_keep_exact_float_payload(self):
+        for content, expected in (
+            ("50634\n", 50.634),
+            ("  50634  ", 50.634),
+            ("50634.5", 50.6345),
+        ):
+            with self.subTest(content=content):
+                self.sensor.write_text(content)
+                self.assertEqual(monitor.CPUTempF(), expected)
+                clock = FakeClock(3)
+                client = FakeClient(clock)
+                settings = monitor.Settings.from_mapping(CONFIG)
+                counters = iter((stat((0,) * 10), stat((7, 0, 0, 2, 1, 0, 0, 0, 0, 0))))
+                collector = HostMetricsCollector(
+                    settings.host_id, monitor.CPUTempF,
+                    read_text=lambda path: next(counters) if path == "/proc/stat" else MEMORY,
+                    utcnow=lambda: INSTANT,
+                )
+                monitor.Monitor(
+                    monitor.MqttPublisher(client, settings), collector, settings, clock.monotonic
+                ).run(clock)
+                self.assertEqual(len(client.messages), 1)
+                _, topic, payload, qos, retain = client.messages[0]
+                self.assertEqual((topic, qos, retain), (CONFIG["topic"], 0, False))
+                sample = json.loads(payload)
+                self.assertEqual(sample, {**SAMPLE, "cpu_temp_c": expected})
+                self.assertIs(type(sample["cpu_temp_c"]), float)
+
+    def assert_collection_recovers(self, exception_type):
+        with self.assertRaises(exception_type):
+            monitor.CPUTempF()
+        clock = FakeClock(7)
+        client = FakeClient(clock)
+        settings = monitor.Settings.from_mapping(CONFIG)
+
+        def read_text(path):
+            if path == "/proc/stat":
+                ticks = int(clock.now)
+                return stat((ticks * ticks, 0, 0, ticks, 0, 0, 0, 0, 0, 0))
+            return MEMORY
+
+        def restore_sensor():
+            if self.sensor.exists():
+                self.sensor.chmod(0o600)
+            self.sensor.write_text("50634\n")
+
+        clock.events = {3: restore_sensor}
+        collector = HostMetricsCollector(
+            settings.host_id, monitor.CPUTempF, read_text=read_text,
+            utcnow=lambda: INSTANT,
+        )
+        with self.assertLogs("host_metrics", level="ERROR") as logs:
+            monitor.Monitor(
+                monitor.MqttPublisher(client, settings), collector, settings, clock.monotonic
+            ).run(clock)
+        self.assertEqual(logs.output, [
+            f"ERROR:host_metrics:Collection: temperature read failed ({exception_type.__name__})"
+        ] * 2)
+        self.assertEqual([message[0] for message in client.messages], [4, 6])
+        first_sample = json.loads(client.messages[0][2])
+        self.assertEqual(first_sample["cpu_temp_c"], 50.634)
+        self.assertEqual(first_sample["cpu_busy_pct"], 85.714)
+        client.disconnect.assert_called_once()
+        client.loop_stop.assert_called_once()
+
+    def test_missing_file_logs_drops_and_continues(self):
+        self.assert_collection_recovers(FileNotFoundError)
+
+    def test_unreadable_file_logs_drops_and_continues(self):
+        self.sensor.write_text("50634\n")
+        self.sensor.chmod(0o000)
+        self.addCleanup(self.sensor.chmod, 0o600)
+        try:
+            self.sensor.read_text()
+        except PermissionError:
+            pass
+        else:
+            self.skipTest("test account can bypass file permissions (e.g. root)")
+        self.assert_collection_recovers(PermissionError)
+
+    def test_non_numeric_content_logs_drops_and_continues(self):
+        self.sensor.write_text("abc")
+        self.assert_collection_recovers(ValueError)
 
 
 if __name__ == "__main__":
