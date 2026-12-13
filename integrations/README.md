@@ -337,6 +337,26 @@ of the current launcher. Replace the non-root user, script path and private
 for the alternative virtual-environment
 [dependency mode](../README.md#prerequisites-and-environment), replace only the
 first `ExecStart` argument with the installation's absolute `.venv/bin/python`.
+In a staging copy, set the description under `[Unit]` to the version being
+installed, e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`, on first
+installation and at every upgrade, including the single-user layout. Do this
+before `systemd-analyze verify`, installation, `systemctl daemon-reload` and
+startup/restart; follow [Prepare and verify the unit](../README.md#prepare-and-verify-the-unit).
+The description is static text, shown in the `systemctl status` header as
+`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.2.0` and in
+systemd's `Started`/`Stopped` journal lines; it must be updated at every upgrade.
+The authoritative running-process version is the startup log line
+(`RPi-TMon-MQTT vX.Y.Z starting ...`), for example:
+
+```sh
+sudo journalctl -t rpi-tmon-mqtt -g " starting " -n 1 --no-pager
+```
+
+Use `--version` to check the installed files. For an already installed v2.2.0 unit,
+changing only the description needs a verified staging copy, installation and
+`sudo systemctl daemon-reload`, without restarting the service; see
+[Check the installed version](../README.md#check-the-installed-version).
+
 No background `&` is used. The main guide supports both the dedicated-account `/opt` and
 `/var/lib` layout and the
 [single-user home-directory layout](../README.md#single-user-layout-home-directory)
@@ -432,6 +452,10 @@ filename is the active service.
    together. Keep retained rejection and visible diagnostics.
 7. Stage the reviewed Python script and `host_metrics.py` with its pinned
    environment; update only the identified existing launcher if approved.
+   For systemd, set the staging unit's description to the version being installed,
+   e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`, then run
+   `systemd-analyze verify` and resolve errors before installation, daemon reload
+   and startup.
    Start that one producer with the privately reviewed configuration.
 8. Verify no old-topic publications, one JSON per valid 2-second sample after
    baseline, one historical temperature write and one host point per routed
@@ -447,6 +471,10 @@ filename is the active service.
    `a95288ebce6ba7b9909b2796af42525bdfb07038`. Preserve the original scalar
    topic/credentials; do not replace private settings with placeholders or use
    destructive Git commands on the mounted live checkout.
+   For systemd, set the saved staging unit's description to the version being
+   restored (e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`
+   when restoring v2.2.0), verify it with `systemd-analyze verify` and resolve
+   errors before installation, daemon reload and restart.
 3. Restore only the old scalar input to its unchanged historical writer, then
    restart only the identified original producer after approval.
 4. Confirm scalar temperature resumes with its original series/type and the
