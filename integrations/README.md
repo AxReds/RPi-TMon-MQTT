@@ -471,10 +471,14 @@ filename is the active service.
    `a95288ebce6ba7b9909b2796af42525bdfb07038`. Preserve the original scalar
    topic/credentials; do not replace private settings with placeholders or use
    destructive Git commands on the mounted live checkout.
-   For systemd, set the saved staging unit's description to the version being
+   Only when restoring a previous systemd installation, set the saved staging
+   unit's description to the version being
    restored (e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`
    when restoring v2.2.0), verify it with `systemd-analyze verify` and resolve
    errors before installation, daemon reload and restart.
+   The v1.1.0 installation did not use systemd: restore its inventoried original
+   launcher instead, without editing, installing or reloading a previous unit.
+   Keep the new producer stopped and its writing routes disabled throughout.
 3. Restore only the old scalar input to its unchanged historical writer, then
    restart only the identified original producer after approval.
 4. Confirm scalar temperature resumes with its original series/type and the
