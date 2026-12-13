@@ -333,7 +333,9 @@ the original sample's millisecond precision.
 
 [rpi-tmon-mqtt.service](./systemd/rpi-tmon-mqtt.service) is a template, not proof
 of the current launcher. Replace the non-root user and absolute paths for the
-virtual-environment interpreter, script and private `--config`. No background
+selected Python interpreter, script and private `--config`. Use the
+[dependency modes](../README.md#prerequisites-and-environment) to choose
+`/usr/bin/python3` or the installation's `.venv/bin/python`. No background
 `&` is used. The main guide supports both the dedicated-account `/opt` and
 `/var/lib` layout and the
 [single-user home-directory layout](../README.md#single-user-layout-home-directory)

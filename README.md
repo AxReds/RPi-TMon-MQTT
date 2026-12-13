@@ -21,18 +21,81 @@ the existing Raspberry Pi service.
 - Access to the CPU temperature sensor via `gpiozero`, and read access to the
   **host's** `/proc/stat` and `/proc/meminfo`. Container metrics are not evidence
   of Raspberry Pi host measurements.
-- Python 3, pip and `venv`. Offline tests exercised Python 3.11 only.
+- Python 3. The verified production host uses Raspberry Pi OS / Debian 13
+  (trixie) with Python 3.13. Pip and `venv` are needed only for the alternative
+  virtual-environment installation.
 - Network access and publish permissions for the configured MQTT broker/topic.
   The script uses plain TCP MQTT; TLS is not configured.
 
 The pins in [requirements.txt](./requirements.txt) remain:
 `paho-mqtt==2.1.0` and `gpiozero==2.0.1`.
 
-The [systemd installation guide](#managing-the-systemd-service) below creates a
-separate release directory and its own `.venv`, then installs these requirements.
+Choose one dependency mode below. The
+[systemd installation guide](#managing-the-systemd-service) supports both modes
+with a separate release directory.
 It also supports a [single-user home-directory layout](#single-user-layout-home-directory)
 with private configuration outside the code directory.
 Do not overwrite the source or environment used by a running producer.
+
+### System packages (recommended on Raspberry Pi OS / Debian)
+
+Install the distribution-managed libraries and use `/usr/bin/python3`:
+
+```sh
+sudo apt install python3-paho-mqtt python3-gpiozero
+```
+
+On the verified production trixie host, `python3-paho-mqtt` is `2.1.0-1` and
+`python3-gpiozero` is `2.0.1-0+rpt1+trixie`: their upstream versions match the
+`2.1.0` and `2.0.1` pins above. Check the installed and candidate versions on
+your host and compare their upstream versions with
+[requirements.txt](./requirements.txt); Debian revision suffixes are not Python
+upstream versions:
+
+```sh
+apt-cache policy python3-paho-mqtt python3-gpiozero
+```
+
+The minimum Paho API requirement is `paho-mqtt >= 2.0` for
+`CallbackAPIVersion.VERSION2`; this minimum alone does not prove compatibility
+with every newer version. Review differences and run the
+[offline tests](#offline-tests) before activation.
+
+Libraries receive distribution security fixes through normal host updates:
+
+```sh
+sudo apt update && sudo apt upgrade
+```
+
+Within a stable Debian release, normal security updates backport fixes rather
+than introducing new upstream versions, keeping APIs stable. Upstream version
+jumps are expected at the Debian release upgrade, when the tests must be rerun
+with the new system Python and libraries; review any exceptional package change
+too.
+
+On the verified host, `needrestart` in its default interactive mode proposes
+restarting `rpi-tmon-mqtt.service` after an upgrade: confirm that restart so the
+process uses the updated libraries. If a library update does not prompt for this
+service, restart it explicitly and perform the
+[daily operational checks](#status-logs-and-restart-limits).
+Do not enable `$nrconf{restart}='a'` just for this producer: automatic restart
+policy affects all services on the host, including Docker, not only this unit.
+
+### Virtual environment (other systems or pinned versions)
+
+Use the existing per-installation `.venv` method below when distribution packages
+are unsuitable or exact upstream versions are required. Library updates are
+manual, not inherited from apt; while the producer is stopped, run from the
+installation directory, then run the [offline tests](#offline-tests):
+
+```sh
+.venv/bin/pip install -U -r requirements.txt
+```
+
+The exact pins still constrain Paho and gpiozero; `-U` does not select newer
+versions outside those pins. Adopting different pins requires review and tests.
+Recreate the `.venv` and reinstall dependencies at every Python minor-version
+change (for example, 3.13 to 3.14); do not reuse the old environment.
 
 ## Private configuration
 
@@ -199,19 +262,18 @@ edit a separate installation copy, not the repository's example.
 Use a Debian/Raspberry Pi host running systemd as its service manager, with
 administrator privileges for installation. The producer must run as a non-root
 account with access to its sensor, host `/proc`, private settings and interpreter.
-Python 3, pip, `venv` and Git are required; an administrator can install the
-Debian packages if missing:
+Python 3 and Git are required; an administrator can install the Debian packages
+if missing, then select one of the [dependency modes](#prerequisites-and-environment):
 
 ```sh
 sudo apt-get update
-sudo apt-get install python3 python3-venv python3-pip git
+sudo apt-get install python3 git
 ```
 
 From a trusted source checkout, choose an **existing reviewed release tag**
 containing the script, requirements, configuration example and unit template.
 Do not use the running installation's source directory for these preparations.
-The following Bash example exports that tag into a new directory and installs
-dependencies only in that release's environment:
+The following Bash example exports that tag into a new directory:
 
 ```bash
 RELEASE_TAG="REPLACE_WITH_REVIEWED_TAG"
@@ -223,15 +285,24 @@ INSTALL_DIR="/opt/rpi-tmon-mqtt/releases/$RELEASE_TAG"
   sudo install -d -m 0755 /opt/rpi-tmon-mqtt/releases
   sudo mkdir -m 0755 -- "$INSTALL_DIR"
   git archive "$RELEASE_TAG" | sudo tar -x -C "$INSTALL_DIR"
-  sudo python3 -m venv "$INSTALL_DIR/.venv"
-  sudo "$INSTALL_DIR/.venv/bin/python" -m pip install -r "$INSTALL_DIR/requirements.txt"
 )
 ```
 
 Stop on any error. `mkdir` deliberately fails if the release directory exists;
 do not continue by extracting over it. Record the tag and resolved commit, and
-keep the prior release and `.venv` intact. Treat all paths above as generic
+keep the prior release and any `.venv` intact. Treat all paths above as generic
 installation examples, not paths from a particular Raspberry Pi.
+
+For the recommended system-package mode, install and verify the apt packages
+using [System packages](#system-packages-recommended-on-raspberry-pi-os--debian);
+no `.venv` or pip installation is needed. For the alternative mode, install the
+environment tooling and dependencies in the new release only:
+
+```sh
+sudo apt-get install python3-venv python3-pip &&
+sudo python3 -m venv "$INSTALL_DIR/.venv" &&
+sudo "$INSTALL_DIR/.venv/bin/python" -m pip install -r "$INSTALL_DIR/requirements.txt"
+```
 
 Use an existing suitable non-root account or have an administrator create one.
 For example, **only if this account does not already exist**:
@@ -240,7 +311,7 @@ For example, **only if this account does not already exist**:
 sudo adduser --system --group --home /var/lib/rpi-tmon-mqtt --no-create-home rpimon
 ```
 
-The service account needs read/traverse access to the release and `.venv`, not
+The service account needs read/traverse access to the release and any `.venv`, not
 write access to application code. Review any sensor/group permissions on the
 actual host; do not switch to root as a workaround.
 
@@ -281,20 +352,23 @@ is private, and the account can read it:
 ```sh
 sudo stat -c '%a %U %G' "$CONFIG_FILE"
 sudo -u "$SERVICE_USER" test -r "$CONFIG_FILE"
-sudo -u "$SERVICE_USER" test -x "$INSTALL_DIR/.venv/bin/python"
+sudo -u "$SERVICE_USER" test -x /usr/bin/python3
 sudo -u "$SERVICE_USER" test -r "$INSTALL_DIR/RPi-TMon-MQTT.py"
 ```
 
-These checks expose metadata only, not JSON contents. Complete any deliberate
-permission migration after stopping the old producer.
+For virtual-environment mode, substitute `"$INSTALL_DIR/.venv/bin/python"` in
+the interpreter check. These checks expose metadata only, not JSON contents.
+Complete any deliberate permission migration after stopping the old producer.
 
 ### Single-user layout (home directory)
 
 As a supported alternative to the dedicated `rpimon` account, releases in
 `/opt` and configuration in `/var/lib`, the production Raspberry Pi layout uses
-`/home/pi/RPi-TMon-MQTT` with its own `.venv` and a service running as `pi`.
-Prepare a reviewed code version there while no producer is using it. For a new
-installation, run as `pi` to create the environment and install dependencies:
+`/home/pi/RPi-TMon-MQTT` with a service running as `pi`. Use the recommended
+[system packages](#system-packages-recommended-on-raspberry-pi-os--debian) and
+`/usr/bin/python3`, or the alternative per-installation `.venv`.
+Prepare a reviewed code version there while no producer is using it. Only for a
+new virtual-environment installation, run as `pi`:
 
 ```sh
 cd /home/pi/RPi-TMon-MQTT &&
@@ -334,8 +408,11 @@ In the staging unit copy, use these three literal lines:
 ```ini
 User=pi
 WorkingDirectory=/home/pi/RPi-TMon-MQTT
-ExecStart=/home/pi/RPi-TMon-MQTT/.venv/bin/python /home/pi/RPi-TMon-MQTT/RPi-TMon-MQTT.py --config /home/pi/.config/rpi-tmon-mqtt/config.json
+ExecStart=/usr/bin/python3 /home/pi/RPi-TMon-MQTT/RPi-TMon-MQTT.py --config /home/pi/.config/rpi-tmon-mqtt/config.json
 ```
+
+For virtual-environment mode, replace only the first `ExecStart` argument with
+`/home/pi/RPi-TMon-MQTT/.venv/bin/python`; keep the script and private config paths.
 
 Optionally add the following under `[Service]` when only the CPU temperature
 sensor is needed: it selects gpiozero's native pin factory and eliminates
@@ -373,13 +450,16 @@ sudo systemctl stop rpi-tmon-mqtt.service
 ```
 
 Replace only the code files in `/home/pi/RPi-TMon-MQTT` with the reviewed release,
-including removal of obsolete code files as appropriate. Preserve `.venv` and
+including removal of obsolete code files as appropriate. Preserve any `.venv` and
 `/home/pi/.config/rpi-tmon-mqtt/config.json` (`~/.config` as `pi`); never copy
-example settings over the private JSON. Then update dependencies as `pi`:
+example settings over the private JSON. With system packages, review the new
+release's requirements against the installed apt versions; no pip step is needed.
+Only for virtual-environment mode, update dependencies as `pi` and run the
+[offline tests](#offline-tests) before restarting:
 
 ```sh
 cd /home/pi/RPi-TMon-MQTT &&
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -U -r requirements.txt
 ```
 
 Stop on errors. If the installed unit changes, stage and verify it before
@@ -393,7 +473,9 @@ sudo journalctl -u rpi-tmon-mqtt.service -b -n 100 --no-pager
 ```
 
 Verify one producer, complete JSON delivery and no duplicate historical writes
-as for the dedicated layout. Keeping `.venv` does not keep its dependencies
+as for the dedicated layout. To change dependency mode, follow
+[Switch from .venv to system packages](#switch-from-venv-to-system-packages).
+Keeping `.venv` does not keep its dependencies
 unchanged: rollback may require reinstalling the previous reviewed requirements
 while stopped, as well as restoring the previous code and approved route.
 
@@ -412,7 +494,7 @@ Fill every placeholder in that copy:
 | --- | --- |
 | `User=REPLACE_WITH_NON_ROOT_USER` | Your non-root service account, e.g. `rpimon` |
 | `WorkingDirectory=/ABSOLUTE/PATH/TO/PROJECT` | The absolute release directory |
-| First `ExecStart` argument | Absolute `INSTALL_DIR/.venv/bin/python` path |
+| First `ExecStart` argument | `/usr/bin/python3` for system packages, or absolute `INSTALL_DIR/.venv/bin/python` for a virtual environment |
 | Second `ExecStart` argument | Absolute `INSTALL_DIR/RPi-TMon-MQTT.py` path |
 | Path after `--config` | Absolute private configuration path |
 
@@ -421,8 +503,12 @@ For example, these three lines would use generic paths:
 ```ini
 User=rpimon
 WorkingDirectory=/opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG
-ExecStart=/opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG/.venv/bin/python /opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG/RPi-TMon-MQTT.py --config /var/lib/rpi-tmon-mqtt/config.json
+ExecStart=/usr/bin/python3 /opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG/RPi-TMon-MQTT.py --config /var/lib/rpi-tmon-mqtt/config.json
 ```
+
+For the alternative mode, replace `/usr/bin/python3` with the release's absolute
+`.venv/bin/python` path. The repository template remains generic; edit only the
+staging installation copy.
 
 Replace the tag placeholder too. Write literal absolute paths, not shell
 variables, into the unit. No virtual-environment activation or trailing `&` is
@@ -493,21 +579,25 @@ tmux new -s tmon
 
 ```sh
 INSTALL_DIR="/opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG"
-cd "$INSTALL_DIR" && .venv/bin/python RPi-TMon-MQTT.py --config /ABSOLUTE/PATH/TO/PRIVATE/config.json
+PYTHON="/usr/bin/python3"
+cd "$INSTALL_DIR" && "$PYTHON" "$INSTALL_DIR/RPi-TMon-MQTT.py" --config /ABSOLUTE/PATH/TO/PRIVATE/config.json
 ```
+
+For the home layout, use `INSTALL_DIR="/home/pi/RPi-TMon-MQTT"` and the private
+`/home/pi/.config/rpi-tmon-mqtt/config.json` path. For virtual-environment mode,
+set `PYTHON="$INSTALL_DIR/.venv/bin/python"` instead.
 
 Detach with Ctrl+B then D, reattach as the same account with
 `tmux attach -t tmon`, and stop with Ctrl+C (clean shutdown, same as SIGTERM).
 
 If SSH drops without `tmux`, the producer may or may not have stopped. Reconnect
-as the same account and find candidates by matching the virtual-environment
-interpreter, rather than a previous producer using system Python:
+as the same account and find candidates by matching the script:
 
 ```sh
-pgrep -af 'venv/bin/python.*RPi-TMon-MQTT[.]py'
+pgrep -af 'RPi-TMon-MQTT[.]py'
 ```
 
-This lists candidates only: other releases may also use a virtual environment.
+This lists candidates only: other releases may use the same interpreter.
 For each candidate, inspect its owner, full command line and working directory.
 Replace `REPLACE_WITH_VERIFIED_TEST_PID` below with the numeric PID, and confirm
 that interpreter, script/release and `--config` path identify the manual test.
@@ -530,7 +620,7 @@ Only if signaling succeeds, wait and check the same PID and candidate list:
 ```sh
 sleep 20
 ps -p "$TEST_PID" -o pid=,user=,args=
-pgrep -af 'venv/bin/python.*RPi-TMon-MQTT[.]py'
+pgrep -af 'RPi-TMon-MQTT[.]py'
 ```
 
 The default `mqtt_shutdown_timeout_seconds` (2 seconds) plus
@@ -589,8 +679,8 @@ not replace the initial runtime/data checks.
 
 These daily checks use the production
 [Single-user layout (home directory)](#single-user-layout-home-directory):
-service `rpi-tmon-mqtt.service`, code and `.venv` in
-`/home/pi/RPi-TMon-MQTT`, and private configuration in
+service `rpi-tmon-mqtt.service`, code in `/home/pi/RPi-TMon-MQTT`, the selected
+system or virtual-environment interpreter, and private configuration in
 `/home/pi/.config/rpi-tmon-mqtt/config.json`. Never print the configuration or
 broker credentials. If journal access is denied, use `sudo` for the log commands.
 
@@ -773,16 +863,19 @@ Do not repeatedly reset the limit to hide an unresolved startup error.
 
 ### Update to another reviewed release
 
-The following procedure keeps separate `/opt` releases and environments.
+The following procedure keeps separate `/opt` code releases and, when selected,
+per-release virtual environments. System packages are shared across releases.
 For an in-place home-directory installation, use
 [Update the single-user installation](#update-the-single-user-installation).
 
 - Record the current tag/commit, release directory, unit (including any
    drop-ins), enabled state and private configuration path/ownership/mode.
-   Keep the old release and `.venv`. Preserve unit and configuration backups
+   Keep the old release and any `.venv`. Preserve unit and configuration backups
    in an administrator-controlled private location outside Git.
 - Repeat release preparation with a different reviewed tag and **new** directory;
-   create its `.venv` there, never over the active installation.
+   for virtual-environment mode, create its `.venv` there, never over the active
+   installation. For system packages, compare installed apt versions with the
+   new release's requirements and run tests; no per-release pip step is needed.
 - Review schema, topic, CLI and dependency changes and prepare the matching
    Node-RED input before cutover. Reuse existing configuration only if compatible;
    otherwise prepare a separate private versioned file with noclobber and fill
@@ -826,10 +919,43 @@ temperature identity/type, new point times and absence of duplicate writes.
 Do not delete the previous release, unit backup or private settings until the
 update has been accepted.
 
+#### Switch from .venv to system packages
+
+For an existing installation, first install the apt packages and compare their
+upstream versions with the reviewed release's requirements:
+
+```sh
+sudo apt install python3-paho-mqtt python3-gpiozero &&
+apt-cache policy python3-paho-mqtt python3-gpiozero
+```
+
+Stop on installation errors or incompatible versions. Run the offline tests with
+`/usr/bin/python3`, not the old `.venv`. Preserve a known-good unit and environment
+for rollback. Prepare and verify a staging unit as above, changing the first
+`ExecStart` argument to `/usr/bin/python3`; keep `User`, `WorkingDirectory`, script
+and private `--config` unchanged. For the home layout, the resulting line is the
+one in [Single-user layout](#single-user-layout-home-directory).
+
+After installing that verified unit copy (and reviewing any interpreter override
+in drop-ins), reload and restart:
+
+```sh
+sudo systemctl daemon-reload &&
+sudo systemctl restart rpi-tmon-mqtt.service
+```
+
+Perform the [operational checks](#status-logs-and-restart-limits), including
+`MainPID`/command-line verification that the service uses `/usr/bin/python3`,
+complete MQTT delivery and single historical writes. Only after successful
+verification and acceptance, remove the old installation's `.venv` if no other
+launcher needs it; never remove private configuration or code with it.
+
 ### Roll back
 
 For a previous systemd installation, prepare the saved unit with paths to the
-retained previous release, `.venv` and private configuration. Set
+retained previous release, any `.venv` and private configuration. System-package
+updates are host-wide: restoring old code does not restore old libraries, so
+verify compatibility with the installed packages before restarting. Set
 `PREVIOUS_UNIT_FILE` to its absolute location and check the old version's
 CLI/configuration behavior rather than assuming it supports new flags.
 
@@ -974,10 +1100,22 @@ No InfluxDB migration or Telegraf installation is involved.
 
 ## Offline tests
 
-From the project directory, with the pinned dependencies available:
+From the project directory, with the selected dependencies installed, test using
+the same interpreter as the service. For system packages:
+
+```sh
+/usr/bin/python3 -m unittest discover -s tests -v
+```
+
+For virtual-environment mode:
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
+```
+
+In either mode, also run:
+
+```sh
 node --test tests/test_node_red.cjs
 git diff --check
 ```
