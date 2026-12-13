@@ -1,4 +1,4 @@
-#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v2.2.0.
+#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v2.3.0.
 #Copyright (C) 2020 Alessio Rossini <alessior@live.com>
 #Original source code available at https://github.com/AxReds/RPi-TMon-MQTT
 
@@ -40,7 +40,7 @@ import paho.mqtt.client as mqtt
 from host_metrics import HostMetricsCollector
 
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 LOG = logging.getLogger(__name__)
 CPU_TEMP_SENSOR_FILE = "/sys/class/thermal/thermal_zone0/temp"

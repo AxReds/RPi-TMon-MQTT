@@ -1,5 +1,5 @@
 [Unit]
-Description=Raspberry Pi host metrics over MQTT v2.2.0
+Description=Raspberry Pi host metrics over MQTT v2.3.0
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=60s
