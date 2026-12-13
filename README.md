@@ -30,6 +30,8 @@ The pins in [requirements.txt](./requirements.txt) remain:
 
 The [systemd installation guide](#managing-the-systemd-service) below creates a
 separate release directory and its own `.venv`, then installs these requirements.
+It also supports a [single-user home-directory layout](#single-user-layout-home-directory)
+with private configuration outside the code directory.
 Do not overwrite the source or environment used by a running producer.
 
 ## Private configuration
@@ -41,6 +43,9 @@ account exclusive unprivileged read access. Root administrators necessarily
 retain privileged access. Fill in settings privately on the approved host.
 Never put private configuration in Git, documentation or logs.
 `/config.json` remains ignored by Git; the example is intentionally trackable.
+Both the dedicated-account `/var/lib` layout and the
+[single-user `~/.config` layout](#single-user-layout-home-directory) keep private
+settings outside the code directory.
 
 ### Parameters and validation
 
@@ -77,6 +82,9 @@ Without `--config`, the script reads `config.json` beside
 [RPi-TMon-MQTT.py](./RPi-TMon-MQTT.py). An absolute `--config` path is used
 as given. A relative one is resolved against the script's directory, **not**
 the current working directory. There are no fixed installation paths in source.
+There is no configuration search order or automatic lookup in `~/.config`,
+`$XDG_CONFIG_HOME`, `/var/lib` or `/home`. Select an external configuration with
+an explicit absolute `--config` path; systemd unit paths must not use `~`.
 
 Examples using placeholder paths; complete the migration checks before starting:
 
@@ -279,6 +287,115 @@ sudo -u "$SERVICE_USER" test -r "$INSTALL_DIR/RPi-TMon-MQTT.py"
 
 These checks expose metadata only, not JSON contents. Complete any deliberate
 permission migration after stopping the old producer.
+
+### Single-user layout (home directory)
+
+As a supported alternative to the dedicated `rpimon` account, releases in
+`/opt` and configuration in `/var/lib`, the production Raspberry Pi layout uses
+`/home/pi/RPi-TMon-MQTT` with its own `.venv` and a service running as `pi`.
+Prepare a reviewed code version there while no producer is using it. For a new
+installation, run as `pi` to create the environment and install dependencies:
+
+```sh
+cd /home/pi/RPi-TMon-MQTT &&
+python3 -m venv .venv &&
+.venv/bin/pip install -r requirements.txt
+```
+
+Keep the private configuration at
+`/home/pi/.config/rpi-tmon-mqtt/config.json`, outside the code directory and
+therefore outside this repository's Git tracking and untouched by code updates.
+The `rpi-tmon-mqtt` directory must have mode `0700` and the file mode `0600`,
+both owned by the service user `pi`. For a new configuration only, run as `pi`:
+
+```bash
+INSTALL_DIR="/home/pi/RPi-TMon-MQTT"
+CONFIG_DIR="/home/pi/.config/rpi-tmon-mqtt"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+(
+  set -e
+  umask 077
+  if ! test -d "$CONFIG_DIR"; then
+    install -d -m 0700 "$CONFIG_DIR"
+  fi
+  set -C
+  cat "$INSTALL_DIR/config.example.json" > "$CONFIG_FILE"
+)
+```
+
+Noclobber refuses to overwrite existing settings. Fill in the new file privately
+as `pi`; if it already exists, preserve it and review ownership and permissions
+before any deliberate migration. Apply the metadata/readability checks in
+[Private service configuration](#private-service-configuration) with
+`SERVICE_USER="pi"` and the paths above.
+
+In the staging unit copy, use these three literal lines:
+
+```ini
+User=pi
+WorkingDirectory=/home/pi/RPi-TMon-MQTT
+ExecStart=/home/pi/RPi-TMon-MQTT/.venv/bin/python /home/pi/RPi-TMon-MQTT/RPi-TMon-MQTT.py --config /home/pi/.config/rpi-tmon-mqtt/config.json
+```
+
+Optionally add the following under `[Service]` when only the CPU temperature
+sensor is needed: it selects gpiozero's native pin factory and eliminates
+`PinFactoryFallback` warnings from probing other factories.
+
+```ini
+Environment=GPIOZERO_PIN_FACTORY=native
+```
+
+Calculate the stop deadline in seconds as
+`TimeoutStopSec = max(15, ceil(mqtt_shutdown_timeout_seconds + mqtt_connect_timeout_seconds + 5))`.
+With defaults, `2 + 5 + 5 = 12`, so use `TimeoutStopSec=15s`. This is a starting
+budget, not a measured guarantee: increase it if Pi/DNS or network-thread delays
+require more time. Keep the other template settings and follow
+[Prepare and verify the unit](#prepare-and-verify-the-unit), migration checks and
+[Install, start, verify, then enable boot startup](#install-start-verify-then-enable-boot-startup).
+
+This layout is simpler to maintain as the interactive user, but the service
+has `pi`'s permissions and access, rather than a separate service identity.
+Private mode bits do not isolate settings from other processes running as `pi`,
+and that user can modify the code. The dedicated-account layout remains the
+better choice for separation and release-by-release rollback.
+
+#### Update the single-user installation
+
+Record the installed reviewed tag/commit and preserve a rollback copy of the
+code outside the active directory, plus private unit/configuration backups.
+Review release, schema and dependency compatibility and complete the same
+single-producer/Node-RED route checks as in
+[Update to another reviewed release](#update-to-another-reviewed-release).
+Stop the service and verify its producer has exited before replacing code:
+
+```sh
+sudo systemctl stop rpi-tmon-mqtt.service
+```
+
+Replace only the code files in `/home/pi/RPi-TMon-MQTT` with the reviewed release,
+including removal of obsolete code files as appropriate. Preserve `.venv` and
+`/home/pi/.config/rpi-tmon-mqtt/config.json` (`~/.config` as `pi`); never copy
+example settings over the private JSON. Then update dependencies as `pi`:
+
+```sh
+cd /home/pi/RPi-TMon-MQTT &&
+.venv/bin/pip install -r requirements.txt
+```
+
+Stop on errors. If the installed unit changes, stage and verify it before
+installation and run `sudo systemctl daemon-reload`. After successful dependency
+installation and route checks:
+
+```sh
+sudo systemctl restart rpi-tmon-mqtt.service
+sudo systemctl status rpi-tmon-mqtt.service --no-pager
+sudo journalctl -u rpi-tmon-mqtt.service -b -n 100 --no-pager
+```
+
+Verify one producer, complete JSON delivery and no duplicate historical writes
+as for the dedicated layout. Keeping `.venv` does not keep its dependencies
+unchanged: rollback may require reinstalling the previous reviewed requirements
+while stopped, as well as restoring the previous code and approved route.
 
 ### Prepare and verify the unit
 
@@ -502,6 +619,10 @@ sudo systemctl status rpi-tmon-mqtt.service --no-pager
 Do not repeatedly reset the limit to hide an unresolved startup error.
 
 ### Update to another reviewed release
+
+The following procedure keeps separate `/opt` releases and environments.
+For an in-place home-directory installation, use
+[Update the single-user installation](#update-the-single-user-installation).
 
 - Record the current tag/commit, release directory, unit (including any
    drop-ins), enabled state and private configuration path/ownership/mode.
