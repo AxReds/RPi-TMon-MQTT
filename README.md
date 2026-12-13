@@ -18,7 +18,9 @@ Never run two producers feeding the same temperature-writing route.
 
 An existing MQTT broker is required. The installer supports Debian-family
 aarch64 hosts with systemd as PID 1, an existing non-root service account,
-Python 3 and working sudo. It never installs or configures a broker.
+Python 3.12 or later and working sudo. A distribution backport providing
+`tarfile.data_filter` is also accepted; otherwise preflight stops before changes.
+The installer never installs or configures a broker.
 Run as your regular user after reviewing the pinned release:
 
 ```sh
@@ -29,6 +31,18 @@ Download first, inspect, then run; never pipe a moving branch into a shell.
 This URL requires the v2.3.0 tag to have been published. Before publication,
 use a reviewed local release with `--source` instead.
 
+Over SSH, run the installer inside **tmux or screen** so a dropped connection
+does not lose the interactive session. During cutover, SIGINT (Ctrl+C), SIGHUP
+and SIGTERM request recovery at safe checkpoints rather than interrupting a
+directory move. Further signals during recovery are deferred until the recovery
+attempt finishes, then the installer exits non-zero. Child commands keep their
+normal terminal behavior, including sudo password prompts.
+An EIO/EPIPE terminal-output failure cannot abort recovery midway. If the
+connection is gone, reconnect and inspect the service and journal; output cannot
+be delivered to a disconnected terminal. A late interrupt after verification
+finishes cleanup safely, then reports the installed version, service state and
+any retained moved application directories rather than claiming success.
+
 The Bash entry point uses Python's standard library for configuration, archive
 validation and transaction handling. It checks the OS, architecture, service
 manager and sudo before installation, detects an existing unit and reuses its
@@ -38,8 +52,11 @@ with guidance to [Migrate without parallel producers](#migrate-without-parallel-
 the installer never edits crontab. Unit drop-ins require manual review.
 
 Questions cover broker server/port, username, hidden password, topic, host_id,
-service user and paths. Enter retains existing values on upgrade, including the
-password; advanced settings are retained unless explicitly selected. Review the
+service user and paths. First installation has **no default password**: empty
+answers or example placeholders are rejected, with at most three attempts before
+cancellation (exit 3, no installation changes). Enter retains existing values
+on upgrade or reconfiguration, including the password; advanced settings are
+retained unless explicitly selected. Review the
 summary and confirm before proceeding. New installations default to the selected
 user's home directory and private configuration under that user's `.config`;
 the private directory is mode 700 and config file mode 600.
@@ -51,8 +68,9 @@ No apt upgrade, removal or autoremove is performed. Configuration is generated
 with Python, validated by the program's own loader and atomically installed.
 The broker check authenticates and disconnects without publishing/subscribing.
 
-The installer stages the release beside the active directory, runs its Python
-tests as the service user, verifies a staged unit, and creates a recovery point
+The installer stages the release beside the active directory, runs every
+`tests/test_*.py` program module except `test_installer.py` as the service user,
+verifies a staged unit, and creates a recovery point
 before stopping the old producer. The unit keeps the template's restart/lock
 settings, `SyslogIdentifier=rpi-tmon-mqtt` and versioned Description. After a
 bounded stop and producer-exit check, one start follows the swap. Verification
@@ -60,6 +78,11 @@ checks the version, active service, zero restarts, a fresh startup record for
 MainPID and exactly one producer. Previous enabled/active state is restored;
 a verified first installation is enabled. Failures recover the previous
 installation or explicitly report recovery failure, never success.
+Startup verification retries the privileged field-match query
+`journalctl _SYSTEMD_UNIT=rpi-tmon-mqtt.service _PID=<MainPID> -o cat --no-pager`
+until the bounded deadline; it uses neither `--since` nor a combined `-u`/PID
+query. The installer's own suite runs separately in the fake-root harness, never
+during application staging.
 
 An installed v2.3.0 offers reconfiguration only and does not replace the recovery
 archive. A newer installed version is refused; use a reviewed rollback instead.
@@ -97,9 +120,8 @@ method, date, service user, paths, interpreter and enabled/active state.
 The older recovery point is replaced only after the new archive is validated.
 
 The saved installer works offline and needs no download or apt operations.
-The underlying invocation is
-`bash /var/backups/rpi-tmon-mqtt/install.sh --rollback`. Because the saved copy is
-root-private, invoke it with explicit privilege and service identity:
+Because the saved copy is root-private, use the actual service user in the
+privileged command printed after a successful upgrade, for example:
 
 ```sh
 sudo bash /var/backups/rpi-tmon-mqtt/install.sh --rollback --service-user example-user
@@ -118,6 +140,11 @@ service is started for verification and stopped again. Failed restoration
 attempts recover the current installation and report both outcomes; the recovery
 archive and saved installer remain intact even after successful rollback.
 Run the reviewed v2.3.0 installer again to upgrade afterward.
+If an upgrade and its automatic rollback both fail, exit 6 reports the version
+actually installed, the resulting service state and any retained moved
+application directories. Fallback verification uses that current release's
+interpreter and version method, not the pre-upgrade manifest. A recovered new
+release is never described as a successful restoration of the old one.
 
 Rollback **cannot repair data already written to InfluxDB** and does not remove
 apt packages. Find the snapshot boundary in the manifest's `created_at`, then
@@ -137,6 +164,9 @@ as an installation rollback step.
 
 - Add a guided, release-pinned installer with dry-run and local-source modes.
 - Keep one self-sufficient recovery point and support delayed offline rollback.
+- Require Python 3.12 or an extraction-filter backport; stage only program tests.
+- Make cutover and recovery interruption-safe, including terminal-output loss;
+  use tmux or screen over SSH.
 - Correct the v1.1.0 rollback note: it had no previous systemd unit to edit.
 - Change producer version metadata only; payload, schema, topic semantics,
   cadence, MQTT lifecycle, lock and Node-RED adapter are unchanged.
@@ -1480,9 +1510,10 @@ privileged steps run directly against stub commands. Stubs record arguments
 outside the fake-root tree and simulate service/process/journal/package state.
 The broker result is scripted only under this test root; there is no network or
 live service activity. Real Bash, tar and the selected Python interpreter are
-used. Synthetic release tests keep staged-test execution finite while testing
-the same production staging path. Never set the test-root variable for an
-actual installation.
+used. Staging-selection tests include the real program modules and a deliberately
+failing installer module that must be excluded. Injected SIGINT/SIGHUP/SIGTERM
+and EIO/EPIPE failures exercise recovery without touching live services.
+Never set the test-root variable for an actual installation.
 
 Node.js tests use its built-in runner (18+; 22 exercised). They check exact
 schema, retained/invalid input rejection, both routes, synthetic legacy type/

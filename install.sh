@@ -26,7 +26,7 @@ if [[ -n ${RPI_TMON_TEST_ROOT:-} ]]; then
     python="${RPI_TMON_TEST_ROOT%/}/usr/bin/python3"
 fi
 if [[ ! -x $python ]]; then
-    printf 'Python 3 is required; no changes made.\n' >&2
+    printf 'Python 3.12 or later is required; no changes made.\n' >&2
     exit 4
 fi
 
@@ -35,6 +35,8 @@ exec "$python" /dev/fd/3 "$INSTALLER_VERSION" "${BASH_SOURCE[0]}" "$@" 3<<'PY'
 import argparse
 import configparser
 import datetime
+import errno
+from functools import wraps
 import getpass
 import json
 import os
@@ -42,12 +44,14 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+from contextlib import contextmanager
 
 
 VERSION, INSTALLER = sys.argv[1:3]
@@ -55,12 +59,79 @@ UNIT = "rpi-tmon-mqtt.service"
 RECOVERY = "/var/backups/rpi-tmon-mqtt"
 SCRIPT = "RPi-TMon-MQTT.py"
 VERSION_PATTERN = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+OUTPUT_ERRORS = []
 
 
 class Failure(Exception):
     def __init__(self, message, code=1):
         super().__init__(message)
         self.code = code
+
+
+class SafeTerminal:
+    def __init__(self, stream, name):
+        self.stream = stream
+        self.name = name
+        self.failed = False
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def lost(self, error):
+        if error.errno not in (errno.EIO, errno.EPIPE):
+            raise error
+        self.failed = True
+        OUTPUT_ERRORS.append(f"{self.name}: {errno.errorcode[error.errno]}")
+        descriptor = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(descriptor, self.stream.fileno())
+        finally:
+            os.close(descriptor)
+
+    def write(self, text):
+        if not self.failed:
+            try:
+                return self.stream.write(text)
+            except OSError as error:
+                self.lost(error)
+        return len(text)
+
+    def flush(self):
+        if not self.failed:
+            try:
+                self.stream.flush()
+            except OSError as error:
+                self.lost(error)
+
+
+def report_error(message):
+    print(message, file=sys.stderr, flush=True)
+    if sys.stderr.failed and not sys.stdout.failed:
+        print(message, file=sys.stdout, flush=True)
+
+
+def transactional(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        previous = {sig: signal.signal(sig, self.interrupt)
+                    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)}
+        try:
+            result = method(self, *args, **kwargs)
+            self.checkpoint()
+            return result
+        except Failure as error:
+            details = str(error)
+            reason = self.cancellation()
+            if reason and reason not in details:
+                details += "\nDeferred until the recovery attempt finished: " + reason
+            if self._critical:
+                details += "\n" + self.describe_state()
+            raise Failure(details, error.code) from None
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+            self._critical = False
+    return guarded
 
 
 def version_tuple(value):
@@ -82,16 +153,24 @@ def answer(prompt, default=""):
     return data.decode("utf-8").rstrip("\r") or default
 
 
-def secret(default):
-    print("Broker password [Enter keeps the existing value; hidden]: ", end="", flush=True)
-    result = subprocess.run(
-        ["bash", "-c", 'IFS= read -rs reply || exit 1; printf "%s\\n" "$reply"'],
-        stdout=subprocess.PIPE, text=True, check=False,
-    )
-    print()
-    if result.returncode:
-        raise Failure("Password input ended; cancelled.", 3)
-    return result.stdout.removesuffix("\n") or default
+def secret(default=None):
+    for _ in range(3):
+        hint = "required; hidden" if default is None else "Enter keeps the existing value; hidden"
+        print(f"Broker password [{hint}]: ", end="", flush=True)
+        result = subprocess.run(
+            ["bash", "-c", 'IFS= read -rs reply || exit 1; printf "%s\\n" "$reply"'],
+            stdout=subprocess.PIPE, text=True, check=False,
+        )
+        print()
+        if result.returncode:
+            raise Failure("Password input ended; cancelled.", 3)
+        value = result.stdout.rstrip("\n")
+        if default is not None:
+            return value or default
+        if value and value not in ("change-me", "your_mqtt_password"):
+            return value
+        print("A nonempty broker password, not an example placeholder, is required.")
+    raise Failure("No password supplied after 3 attempts; cancelled; no changes made.", 3)
 
 
 def absolute(value):
@@ -118,7 +197,62 @@ class Installer:
         self.old = None
         self.stage = None
         self.created_dirs = []
+        self._critical = False
+        self._interrupted = None
+        self._recovering = 0
+        self._moved_apps = set()
         self.uid = int(self.run(["id", "-u"]).stdout.strip())
+
+    def interrupt(self, signum, frame):
+        self._interrupted = self._interrupted or signum
+        if not self._critical:
+            raise Failure(self.cancellation() + " No cutover started.", 5)
+
+    def cancellation(self):
+        reasons = []
+        if self._interrupted is not None:
+            reasons.append("Interrupted by " + signal.Signals(self._interrupted).name + ".")
+        if OUTPUT_ERRORS:
+            reasons.append("Terminal output lost (" + ", ".join(OUTPUT_ERRORS) + ").")
+        return " ".join(reasons)
+
+    def checkpoint(self):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if not self._recovering and self.cancellation():
+            raise Failure(self.cancellation(), 5)
+
+    @contextmanager
+    def recovering(self):
+        self._recovering += 1
+        try:
+            yield
+        finally:
+            self._recovering -= 1
+
+    def describe_state(self):
+        try:
+            header = self.read(self.path(self.app) / SCRIPT).splitlines()[0]
+            match = re.search(r"\bv(" + VERSION_PATTERN + r")\b", header)
+            version = "v" + match[1] if match else "unrecognized script header"
+        except (Failure, IndexError) as error:
+            version = "unavailable (" + str(error) + ")"
+        try:
+            enabled, active = self.service_state()
+            state = ("active" if active else "inactive") + ", " + (
+                "enabled" if enabled else "disabled")
+        except Failure as error:
+            state = "unavailable (" + str(error) + ")"
+        moved = []
+        for path in sorted(self._moved_apps):
+            try:
+                if self.exists(path):
+                    moved.append(str(path))
+            except Failure as error:
+                moved.append(str(path) + " (inspection failed: " + str(error) + ")")
+        return (f"Installed: {version} at {self.app}; service: {state}.\n"
+                "Moved application directories: " + (", ".join(moved) or "none") + ".\n"
+                f"Recovery backup: {RECOVERY}/previous.tar.")
 
     def path(self, value):
         return self.root / str(value).lstrip("/") if self.root else Path(value)
@@ -170,6 +304,8 @@ class Installer:
             return result.stdout.strip() == "1"
 
     def preflight(self):
+        if sys.version_info < (3, 12) and not hasattr(tarfile, "data_filter"):
+            raise Failure("Python 3.12 or later is required; no changes made.", 4)
         if self.uid == 0 and not self.options.service_user:
             raise Failure("Do not run as root without --service-user NAME.", 4)
         release = self.path("/etc/os-release").read_text()
@@ -350,11 +486,12 @@ class Installer:
         else:
             values = json.loads(self.read(source / "config.example.json"))
             values.update(server="mqtt.example.invalid", username="example-user",
-                          password="change-me", topic="example-host/host-metrics/v1",
+                          topic="example-host/host-metrics/v1",
                           host_id="example-host.example.invalid")
+            values.pop("password", None)
         for key in ("server", "port", "username"):
             values[key] = answer("Broker " + key, str(values[key]))
-        values["password"] = secret(values["password"])
+        values["password"] = secret(values.get("password") if self.old else None)
         for key in ("topic", "host_id"):
             values[key] = answer(key, str(values[key]))
         user = answer("Service user", self.user)
@@ -507,9 +644,22 @@ module["load_settings"](sys.argv[2])
             if entry.name not in (".git", ".venv", "__pycache__"):
                 self.run(["cp", "-a", entry, self.stage / entry.name], privileged=True)
         self.run(["chown", "-R", self.user, self.stage], privileged=True)
-        self.run([self.python, "-m", "unittest", "discover", "-s", "tests", "-v"],
+        program_tests = '''
+from pathlib import Path
+import sys, unittest
+loader = unittest.TestLoader()
+suite = unittest.TestSuite()
+modules = sorted(path for path in Path("tests").glob("test_*.py")
+                 if path.name != "test_installer.py")
+if not modules:
+    sys.exit("Release contains no program test modules")
+for module in modules:
+    suite.addTests(loader.discover("tests", pattern=module.name))
+sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+'''
+        self.run([self.python, "-c", program_tests],
                  user=self.user, cwd=self.stage, timeout=1800)
-        print("Staged Python tests passed.")
+        print("Staged program Python tests passed (installer suite excluded).")
         unit = self.work / UNIT
         unit.write_text(self.unit_text((source / "integrations/systemd" / UNIT).read_text()))
         self.run(["systemd-analyze", "verify", unit], privileged=True)
@@ -633,6 +783,7 @@ module["load_settings"](sys.argv[2])
         while True:
             state = self.run(["systemctl", "is-active", "--quiet", UNIT], check=False,
                              timeout=5)
+            self.checkpoint()
             if state.returncode == 3 and not self.producers():
                 return
             if time.monotonic() >= deadline:
@@ -643,11 +794,12 @@ module["load_settings"](sys.argv[2])
         self.run(["systemctl", "enable" if enabled else "disable", UNIT], privileged=True)
 
     def start_verify(self, version, method, interpreter):
-        since = datetime.datetime.now(datetime.timezone.utc).isoformat()
         deadline = time.monotonic() + 20
         self.run(["systemctl", "reset-failed", UNIT], privileged=True, timeout=5)
         self.run(["systemctl", "start", UNIT], privileged=True, timeout=20)
+        self.checkpoint()
         while True:
+            self.checkpoint()
             active = self.run(["systemctl", "is-active", "--quiet", UNIT], check=False, timeout=5)
             pid = self.run(["systemctl", "show", UNIT, "-p", "MainPID", "--value"],
                            timeout=5).stdout.strip()
@@ -663,14 +815,15 @@ module["load_settings"](sys.argv[2])
                     if actual != version:
                         raise Failure("Installed version verification failed.", 5)
                     if version_tuple(version) >= (2, 2, 0):
-                        journal = self.run(["journalctl", "-u", UNIT, "--since", since,
-                                            "_PID=" + pid, "--no-pager", "-o", "cat"],
+                        journal = self.run(["journalctl", "_SYSTEMD_UNIT=" + UNIT,
+                                            "_PID=" + pid, "-o", "cat", "--no-pager"],
                                            privileged=True).stdout
                         if f"RPi-TMon-MQTT v{version} starting " not in journal:
                             if time.monotonic() < deadline:
                                 time.sleep(0.25)
                                 continue
                             raise Failure("Fresh startup line for MainPID not found.", 5)
+                    self.checkpoint()
                     return pid
             if time.monotonic() >= deadline:
                 raise Failure("Service verification failed within 20 seconds.", 5)
@@ -689,7 +842,7 @@ module["load_settings"](sys.argv[2])
         finally:
             self.run(["rm", "-f", "--", temporary], privileged=True)
 
-    def restore(self, bundle, manifest):
+    def restore(self, bundle, manifest, *, current_version, current_method, current_interpreter):
         verification = self.work / "restore-unit"
         verification.mkdir(exist_ok=True)
         self.run(["cp", bundle / "unit", verification / UNIT], privileged=True)
@@ -704,13 +857,20 @@ module["load_settings"](sys.argv[2])
         was_enabled, was_active = self.service_state()
         moved_app = False
         installed_app = False
+        self._critical = True
         try:
+            self.checkpoint()
             self.stop()
             if self.exists(app):
-                self.run(["mv", "--", app, moved], privileged=True)
-                moved_app = True
+                self._moved_apps.add(moved)
+                try:
+                    self.run(["mv", "--", app, moved], privileged=True)
+                finally:
+                    moved_app = self.exists(moved)
+            self.checkpoint()
             installed_app = True
             self.run(["cp", "-a", bundle / "application", app], privileged=True)
+            self.checkpoint()
             self.run(["cp", "-a", bundle / "unit", self.path(self.unit_path)], privileged=True)
             self.install_file(bundle / "config", self.path(self.config), 0o600, self.user)
             self.run(["systemctl", "daemon-reload"], privileged=True)
@@ -719,24 +879,25 @@ module["load_settings"](sys.argv[2])
                                     manifest["interpreter"])
             if not manifest["active"]:
                 self.stop()
+            self.checkpoint()
         except Failure as original:
             print("Restore failed: " + str(original), file=sys.stderr)
             try:
-                self.stop()
-                if installed_app:
-                    self.remove_tree(app)
-                if moved_app:
-                    self.run(["mv", "--", moved, app], privileged=True)
-                for path, name in ((self.path(self.unit_path), "unit"),
-                                   (self.path(self.config), "config")):
-                    if (current / name).exists():
-                        self.run(["cp", "-a", current / name, path], privileged=True)
-                self.run(["systemctl", "daemon-reload"], privileged=True)
-                self.enabled(was_enabled)
-                self.start_verify(self.old["version"], self.old["version_method"],
-                                  self.old["interpreter"])
-                if not was_active:
+                with self.recovering():
                     self.stop()
+                    if installed_app:
+                        self.remove_tree(app)
+                    if moved_app:
+                        self.run(["mv", "--", moved, app], privileged=True)
+                    for path, name in ((self.path(self.unit_path), "unit"),
+                                       (self.path(self.config), "config")):
+                        if (current / name).exists():
+                            self.run(["cp", "-a", current / name, path], privileged=True)
+                    self.run(["systemctl", "daemon-reload"], privileged=True)
+                    self.enabled(was_enabled)
+                    self.start_verify(current_version, current_method, current_interpreter)
+                    if not was_active:
+                        self.stop()
                 print("Pre-rollback installation recovered; backup remains intact.", file=sys.stderr)
             except Failure as recovery:
                 raise Failure("Restore failed AND current-version recovery failed: " + str(recovery), 6) from None
@@ -761,6 +922,7 @@ module["load_settings"](sys.argv[2])
             raise Failure("Recovery paths/user do not match the installed unit.", 4)
         return self.work / "restore", manifest
 
+    @transactional
     def rollback(self):
         bundle, manifest = self.backup_copy()
         if self.old["version"] == manifest["version"]:
@@ -773,7 +935,9 @@ module["load_settings"](sys.argv[2])
             return
         if answer('Type "rollback" to confirm', "cancel") != "rollback":
             raise Failure("Rollback cancelled; no changes made.", 3)
-        self.restore(bundle, manifest)
+        self.restore(bundle, manifest, current_version=self.old["version"],
+                     current_method=self.old["version_method"],
+                     current_interpreter=self.old["interpreter"])
         print("Backup and saved installer retained. To upgrade again, run the v2.3.0 installer.")
 
     def dry_run(self, source):
@@ -801,24 +965,29 @@ module["load_settings"](sys.argv[2])
         self.broker(candidate)
         saved = self.work / "original-config"
         self.run(["cp", "-a", self.path(self.config), saved], privileged=True)
+        self._critical = True
         try:
+            self.checkpoint()
             self.stop()
             self.apply_config(candidate, self.path(self.app))
             pid = self.start_verify(VERSION, "--version", self.old["interpreter"])
             if not self.old["active"]:
                 self.stop()
+            self.checkpoint()
         except Failure as original:
             print("Reconfiguration failed: " + str(original), file=sys.stderr)
             try:
-                self.stop()
-                self.run(["cp", "-a", saved, self.path(self.config)], privileged=True)
-                if self.old["active"]:
-                    self.start_verify(VERSION, "--version", self.old["interpreter"])
+                with self.recovering():
+                    self.stop()
+                    self.run(["cp", "-a", saved, self.path(self.config)], privileged=True)
+                    if self.old["active"]:
+                        self.start_verify(VERSION, "--version", self.old["interpreter"])
             except Failure as recovery:
                 raise Failure("Reconfiguration recovery failed: " + str(recovery), 6) from None
             raise Failure("Reconfiguration failed; previous configuration restored.", 5) from None
         print(f"Reconfigured v{VERSION}; verification PID {pid}; previous.tar unchanged.")
 
+    @transactional
     def install(self):
         source = self.path(self.app) if self.old and self.old["version"] == VERSION else self.prepare_source()
         if self.options.dry_run:
@@ -852,14 +1021,21 @@ module["load_settings"](sys.argv[2])
                 privileged=True).stdout.split()
         swapped = False
         installed_app = False
+        self._critical = True
         try:
+            self.checkpoint()
             if self.old:
                 self.stop()
-                self.run(["mv", "--", self.path(self.app), old_dir], privileged=True)
-                swapped = True
+                self._moved_apps.add(old_dir)
+                try:
+                    self.run(["mv", "--", self.path(self.app), old_dir], privileged=True)
+                finally:
+                    swapped = self.exists(old_dir)
+            self.checkpoint()
+            installed_app = True
             self.run(["mv", "--", self.stage, self.path(self.app)], privileged=True)
             self.stage = None
-            installed_app = True
+            self.checkpoint()
             self.apply_config(candidate, self.path(self.app))
             self.mkdir(self.path(self.unit_path).parent, owner="root")
             self.install_file(staged_unit, self.path(self.unit_path), 0o644, "root")
@@ -868,40 +1044,47 @@ module["load_settings"](sys.argv[2])
             self.enabled(self.old["enabled"] if self.old else True)
             if self.old and not self.old["active"]:
                 self.stop()
+            self.checkpoint()
         except Failure as original:
             print("Installation failed: " + str(original), file=sys.stderr)
-            if self.old:
-                try:
-                    bundle, manifest = self.backup_copy()
-                    self.restore(bundle, manifest)
-                    if swapped and self.exists(old_dir):
-                        self.remove_tree(old_dir)
-                    print("Automatic rollback succeeded.", file=sys.stderr)
-                except Failure as recovery:
-                    raise Failure("Automatic rollback failed: " + str(recovery), 6) from None
-            else:
-                if self.exists(self.path(self.unit_path)):
-                    self.stop()
-                if installed_app:
-                    self.remove_tree(self.path(self.app))
-                self.run(["rm", "-f", "--", self.path(self.unit_path)], privileged=True)
-                if original_config.exists():
-                    self.run(["cp", "-a", original_config, self.path(self.config)], privileged=True)
-                    self.run(["chmod", config_directory_metadata[0],
-                              self.path(self.config).parent], privileged=True)
-                    self.run(["chown", ":".join(config_directory_metadata[1:]),
-                              self.path(self.config).parent], privileged=True)
+            with self.recovering():
+                if self.old:
+                    try:
+                        bundle, manifest = self.backup_copy()
+                        self.restore(
+                            bundle, manifest,
+                            current_version=VERSION if installed_app else self.old["version"],
+                            current_method="--version" if installed_app else self.old["version_method"],
+                            current_interpreter="/usr/bin/python3" if installed_app else self.old["interpreter"],
+                        )
+                        if swapped and self.exists(old_dir):
+                            self.remove_tree(old_dir)
+                        print("Automatic rollback succeeded.", file=sys.stderr)
+                    except Failure as recovery:
+                        raise Failure("Automatic rollback failed: " + str(recovery), 6) from None
                 else:
-                    self.run(["rm", "-f", "--", self.path(self.config)], privileged=True)
-                self.run(["systemctl", "daemon-reload"], privileged=True)
-                print("First installation cleaned up.", file=sys.stderr)
+                    if self.exists(self.path(self.unit_path)):
+                        self.stop()
+                    if installed_app:
+                        self.remove_tree(self.path(self.app))
+                    self.run(["rm", "-f", "--", self.path(self.unit_path)], privileged=True)
+                    if original_config.exists():
+                        self.run(["cp", "-a", original_config, self.path(self.config)], privileged=True)
+                        self.run(["chmod", config_directory_metadata[0],
+                                  self.path(self.config).parent], privileged=True)
+                        self.run(["chown", ":".join(config_directory_metadata[1:]),
+                                  self.path(self.config).parent], privileged=True)
+                    else:
+                        self.run(["rm", "-f", "--", self.path(self.config)], privileged=True)
+                    self.run(["systemctl", "daemon-reload"], privileged=True)
+                    print("First installation cleaned up.", file=sys.stderr)
             raise Failure("Installation failed; previous state recovered.", 5) from None
         if swapped:
             self.remove_tree(old_dir)
         print(f"Installed v{VERSION}; verification PID {pid}.")
         if self.old:
             print(f"Backup: {RECOVERY}/previous.tar")
-            print(f"Rollback: bash {RECOVERY}/install.sh --rollback")
+            print(f"Rollback: sudo bash {RECOVERY}/install.sh --rollback --service-user {self.user}")
         else:
             print("First installation: nothing to roll back until a successful upgrade.")
         print("Logs: journalctl -t rpi-tmon-mqtt --no-pager")
@@ -933,6 +1116,9 @@ def main():
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="rpi-tmon-installer-") as work:
         installer = Installer(options, work)
+        sys.stdout = SafeTerminal(sys.stdout, "stdout")
+        sys.stderr = SafeTerminal(sys.stderr, "stderr")
+
         try:
             installer.preflight()
             installer.detect()
@@ -947,9 +1133,9 @@ def main():
 try:
     main()
 except Failure as error:
-    print("ERROR: " + str(error), file=sys.stderr)
+    report_error("ERROR: " + str(error))
     sys.exit(error.code)
 except (OSError, ValueError, tarfile.TarError, UnicodeError) as error:
-    print(f"ERROR: {type(error).__name__}; operation stopped. No success is claimed.", file=sys.stderr)
+    report_error(f"ERROR: {type(error).__name__}; operation stopped. No success is claimed.")
     sys.exit(1)
 PY
