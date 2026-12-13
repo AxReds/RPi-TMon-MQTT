@@ -587,14 +587,61 @@ not replace the initial runtime/data checks.
 
 ### Status, logs and restart limits
 
+These daily checks use the production
+[Single-user layout (home directory)](#single-user-layout-home-directory):
+service `rpi-tmon-mqtt.service`, code and `.venv` in
+`/home/pi/RPi-TMon-MQTT`, and private configuration in
+`/home/pi/.config/rpi-tmon-mqtt/config.json`. Never print the configuration or
+broker credentials. If journal access is denied, use `sudo` for the log commands.
+
+#### Service state
+
+Inspect state and recent service messages; expect `Active: active (running)`.
+
 ```sh
-sudo systemctl status rpi-tmon-mqtt.service --no-pager
-sudo journalctl -u rpi-tmon-mqtt.service -b -n 100 --no-pager
-sudo journalctl -u rpi-tmon-mqtt.service -f
+systemctl status rpi-tmon-mqtt.service --no-pager
 ```
 
-`-b` selects the current boot, `-n 100` shows recent records, and `-f` follows
-new records. Ctrl+C stops log following, not the service.
+Check runtime state; expect `active` and exit status 0 while running.
+
+```sh
+systemctl is-active rpi-tmon-mqtt.service
+```
+
+Check boot startup; expect `enabled` after the verified installation has been
+enabled. This does not prove the service is running now.
+
+```sh
+systemctl is-enabled rpi-tmon-mqtt.service
+```
+
+#### Recent and live logs
+
+Read the last 50 records; expect startup/collection/MQTT messages without
+repeated errors. Add `-b` to restrict records to the current boot.
+
+```sh
+journalctl -u rpi-tmon-mqtt.service -n 50 --no-pager
+```
+
+Follow new records; expect new events as they occur. Ctrl+C exits log following,
+not the service; silence alone does not mean samples have stopped.
+
+```sh
+journalctl -u rpi-tmon-mqtt.service -f
+```
+
+Review the last hour; expect the recent connection, shutdown or error history.
+
+```sh
+journalctl -u rpi-tmon-mqtt.service --since "-1h" --no-pager
+```
+
+Normal startup includes `MQTT: connected` when the broker accepts the connection
+and `Collection: initial CPU baseline; skipping host sample` for the first CPU
+reading. The baseline is not an error; a later valid reading produces a sample.
+An `active` service does **not** prove MQTT delivery: the client can remain alive
+while retrying a connection. Check the approved Node-RED input and database too.
 
 - `Configuration:` means missing/unreadable JSON or invalid settings; startup
   exits nonzero. Check the configured path, service-user access and schema
@@ -606,16 +653,122 @@ new records. Ctrl+C stops log following, not the service.
   events. Check broker reachability, ACL and topic privately. Use an appropriate
   `log_level` (normally `INFO`) when diagnosing.
 
+#### Controlled restart, stop and start
+
+Restart after a reviewed change; expect a clean stop followed by one running
+producer. Recheck service state, logs and data delivery afterward.
+
+```sh
+sudo systemctl restart rpi-tmon-mqtt.service
+```
+
+Stop before maintenance or a foreground test; expect `inactive` and the producer
+PID to have exited. systemd waits for shutdown up to `TimeoutStopSec`, then can
+forcibly terminate the process. If stopping fails, investigate before proceeding.
+
+```sh
+sudo systemctl stop rpi-tmon-mqtt.service
+```
+
+Start only after confirming no other producer remains; expect `active` and one
+producer, then verify MQTT/database arrival.
+
+```sh
+sudo systemctl start rpi-tmon-mqtt.service
+```
+
+#### One producer only
+
+List producer candidates; while the service is running, expect exactly one row
+with the intended interpreter, script and absolute `--config` path above.
+
+```sh
+pgrep -af "RPi-TMon-MQTT.py"
+```
+
+Read systemd's main PID; expect a nonzero PID matching that single row.
+`0` means there is no current main process, not a healthy running producer.
+
+```sh
+systemctl show -p MainPID --value rpi-tmon-mqtt.service
+```
+
+Never launch a manual copy while the service is active. For a foreground test,
+first use the stop command above and verify exit, then follow
+[Manual foreground test before systemd](#manual-foreground-test-before-systemd).
+Stop that test and verify it has exited before using the start command above.
+Never use `pkill python` or `killall python`; inspect exact process identities.
+
+#### InfluxDB 2.x data arrival
+
+In **Data Explorer -> Script Editor**, select **View Raw Data** to inspect these
+read-only Flux results. Replace `YOUR_BUCKET` with the existing bucket.
+The repository does not confirm the historical temperature measurement/field:
+`CPU-Temp`/`value` below is the requested example, not a new schema definition.
+Use the inventoried historical identity and tag/field filters if different;
+do not change the writer or Grafana query to fit the example.
+
+Count historical temperature points per minute; expect about 30 per complete
+minute at the default 2-second interval, per selected field/tag series.
+Roughly twice that suggests two producers or duplicate writing routes; partial
+minutes at the window edges are normal, and dropped samples can lower counts.
+This query selects all fields in the measurement; if there are multiple fields
+or hosts, filter to the confirmed temperature field (for example `value`) and
+host tags before counting. Same-timestamp upserts can hide duplicate writes.
+
+```flux
+from(bucket: "YOUR_BUCKET")
+  |> range(start: -10m)
+  |> filter(fn: (r) => r._measurement == "CPU-Temp")
+  |> aggregateWindow(every: 1m, fn: count, createEmpty: false)
+```
+
+Inspect the latest RAM percentage points; expect up to five recent values for
+each host with millisecond sample times matching the corresponding MQTT
+`sampled_at`, not ingestion or rounded window times. The string timestamp may
+omit trailing fractional zeros; its instant must still match to the millisecond.
+Filter to the intended `host` if the bucket contains multiple hosts.
+
+```flux
+from(bucket: "YOUR_BUCKET")
+  |> range(start: -10m)
+  |> filter(fn: (r) => r._measurement == "host_metrics_v1" and r._field == "ram_used_pct")
+  |> map(fn: (r) => ({r with t: string(v: r._time)}))
+  |> keep(columns: ["t", "_value", "host"])
+  |> sort(columns: ["t"], desc: true)
+  |> limit(n: 5)
+```
+
+#### Node-RED rejects and flow context
+
+If Debug shows `Rejected host metrics`, read the reason in the message; rejected
+samples must not reach either writer. After a Node-RED restart, check
+**Context Data -> Flow** on the Function's tab for `host_metrics_host_id`,
+`host_metrics_topic`, `legacy_temperature_topic` and
+`legacy_temperature_payload_type`. Expect all four reviewed string values;
+memory context may have been cleared. Follow
+[Add the Function and initialize flow context](./integrations/README.md#2-add-the-function-and-initialize-flow-context)
+to initialize them, rather than changing the validator or assuming persistence.
+
+#### Symptom -> First check
+
+| Symptom | First check |
+| --- | --- |
+| No data in InfluxDB | Check service/logs, approved MQTT input, Node-RED rejects and writer errors, then the bucket, measurement, field and host filters. `active` alone is insufficient. |
+| Restart loop or `start-limit-hit` | Read startup errors and correct the cause; then use `reset-failed` below and the controlled restart above. |
+| Double temperature rate | Compare the producer list with `MainPID` and check for two inputs/writing routes; account for partial windows and per-series counts. |
+| Node-RED reject | Read the Debug reason and verify all four Flow context keys using the linked initialization procedure. |
+
 Repeated startup failure can reach the template's five-starts-in-60-seconds
 limit. **Correct the underlying cause first**, reverify/reload the unit if it
-changed, then clear the failed/rate-limit state and restart:
+changed, then clear the failed/rate-limit state; expect the limit to be reset,
+not the service to be started:
 
 ```sh
 sudo systemctl reset-failed rpi-tmon-mqtt.service
-sudo systemctl restart rpi-tmon-mqtt.service
-sudo systemctl status rpi-tmon-mqtt.service --no-pager
 ```
 
+Use the controlled restart above and recheck state, logs and data.
 Do not repeatedly reset the limit to hide an unresolved startup error.
 
 ### Update to another reviewed release
