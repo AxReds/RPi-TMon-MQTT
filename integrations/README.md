@@ -333,8 +333,15 @@ the original sample's millisecond precision.
 
 [rpi-tmon-mqtt.service](./systemd/rpi-tmon-mqtt.service) is a template, not proof
 of the current launcher. Replace the non-root user and absolute paths for the
-virtual-environment interpreter, script and private `--config`. No background
-`&` is used. The example specifies:
+selected Python interpreter, script and private `--config`. Use the
+[dependency modes](../README.md#prerequisites-and-environment) to choose
+`/usr/bin/python3` or the installation's `.venv/bin/python`. No background
+`&` is used. The main guide supports both the dedicated-account `/opt` and
+`/var/lib` layout and the
+[single-user home-directory layout](../README.md#single-user-layout-home-directory)
+with `User=pi` and an explicit absolute `--config` in `/home/pi/.config`.
+That subsection covers private permissions, the optional native gpiozero pin
+factory, stop-deadline sizing and in-place updates. The example specifies:
 
 - `Restart=on-failure`, `RestartSec=5s`;
 - at most 5 starts within 60 seconds;
