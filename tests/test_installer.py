@@ -99,7 +99,8 @@ elif command == "curl":
 elif command == "crontab":
     if "-l" not in args:
         sys.exit(99)
-    print(control.get("cron", ""))
+    user = args[args.index("-u") + 1]
+    print(control.get("crontabs", {}).get(user, control.get("cron", "")))
 elif command == "systemd-analyze":
     if args[0] != "verify" or Path(args[1]).name != "rpi-tmon-mqtt.service":
         sys.exit(99)
@@ -381,6 +382,22 @@ class InstallerTests(unittest.TestCase):
         self.save()
         result = self.invoke("--source", str(self.source))
         self.assertIn("without --service-user", result.stderr)
+
+    def test_root_legacy_cron_blocks_install_but_commented_entry_does_not(self):
+        entry = "@reboot python3 " + APP + "/RPi-TMon-MQTT.py"
+        self.control["crontabs"] = {"root": entry}
+        self.save()
+        before = self.tree_hash()
+        result = self.install(answers="")
+        self.assertIn("Migrate without parallel producers", result.stderr)
+        self.assertEqual(self.tree_hash(), before)
+        self.control["crontabs"]["root"] = "# " + entry
+        self.save()
+        before = self.tree_hash()
+        result = self.invoke("--dry-run", "--source", str(self.source),
+                             "--service-user", "example-user", answers="")
+        self.assert_ok(result)
+        self.assertEqual(self.tree_hash(), before)
 
     def test_broker_failures_change_nothing_and_offer_retry(self):
         for reason in ("auth", "unreachable", "timeout"):

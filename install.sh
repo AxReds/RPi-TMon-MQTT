@@ -110,7 +110,8 @@ class Installer:
             "RPI_TMON_TEST_ROOT") else None
         self.python = self.path("/usr/bin/python3")
         self.unit_path = "/etc/systemd/system/" + UNIT
-        self.user = options.service_user or os.environ.get("SUDO_USER") or getpass.getuser()
+        self.invoking_user = os.environ.get("SUDO_USER") or getpass.getuser()
+        self.user = options.service_user or self.invoking_user
         self.app = ""
         self.working = ""
         self.config = ""
@@ -295,10 +296,14 @@ class Installer:
             if version_tuple(version) > version_tuple(VERSION) and not self.options.rollback:
                 raise Failure("Installed version is newer; use --rollback to restore a saved version.", 4)
         else:
-            cron = self.run(["crontab", "-u", self.user, "-l"], privileged=True, check=False)
-            if cron.returncode not in (0, 1):
-                raise Failure("Could not inspect the existing crontab; no changes made.", 4)
-            if (self.exists(self.path(self.app)) or self.producers() or SCRIPT in cron.stdout):
+            legacy_cron = False
+            for user in sorted({self.user, self.invoking_user, "root"}):
+                cron = self.run(["crontab", "-u", user, "-l"], privileged=True, check=False)
+                if cron.returncode not in (0, 1):
+                    raise Failure("Could not inspect an existing crontab; no changes made.", 4)
+                legacy_cron |= any(SCRIPT in line and not line.lstrip().startswith("#")
+                                   for line in cron.stdout.splitlines())
+            if self.exists(self.path(self.app)) or self.producers() or legacy_cron:
                 raise Failure("Legacy or unknown installation. See README: Migrate without parallel producers.", 4)
             self.working = self.app
             self.check_layout(self.app, self.config)
