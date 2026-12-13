@@ -376,6 +376,10 @@ Older producers without locks (for example v1.1.0) found in `/proc` are only
 reported at WARNING level with PID and command line after successful
 acquisition; they do not block intentional v1/v2 migration on different topics.
 Still verify that only one route writes historical temperature.
+This informational PID list includes only Python executables with an exact
+`RPi-TMon-MQTT.py` path argument, excluding the current process and all ancestors.
+Timeout/sudo/shell wrappers and editors/grep/pgrep mentioning the script are not
+producers. This filtering does not change the `flock` decision or legacy warnings.
 
 A manual foreground test while this v2 service holds the same lock immediately
 exits with ERROR/status 75. Conversely, the service cannot start until the

@@ -65,9 +65,29 @@ def acquire_instance_lock(path):
 
 
 def other_producers():
+    excluded_pids = {os.getpid()}
+    parent_pid = os.getppid()
+    while parent_pid and parent_pid not in excluded_pids:
+        excluded_pids.add(parent_pid)
+        try:
+            status = (Path("/proc") / str(parent_pid) / "status").read_text()
+        except (PermissionError, FileNotFoundError, ProcessLookupError):
+            break
+        except OSError as error:
+            LOG.warning("Single-instance guard: cannot inspect ancestor PID %s (%s)",
+                        parent_pid, error)
+            break
+        for line in status.splitlines():
+            if line.startswith("PPid:"):
+                parent_pid = int(line.split()[1])
+                break
+        else:
+            LOG.warning("Single-instance guard: missing parent for ancestor PID %s", parent_pid)
+            break
+
     processes = []
     for entry in Path("/proc").glob("[0-9]*"):
-        if not entry.name.isdecimal() or int(entry.name) == os.getpid():
+        if not entry.name.isdecimal() or int(entry.name) in excluded_pids:
             continue
         try:
             arguments = [os.fsdecode(arg) for arg in
@@ -77,7 +97,8 @@ def other_producers():
         except OSError as error:
             LOG.warning("Single-instance guard: cannot inspect PID %s (%s)", entry.name, error)
             continue
-        if any(Path(arg).name == "RPi-TMon-MQTT.py" for arg in arguments):
+        if (arguments and Path(arguments[0]).name.startswith("python")
+                and any(Path(arg).name == "RPi-TMon-MQTT.py" for arg in arguments[1:])):
             processes.append((int(entry.name), shlex.join(arguments)))
     return processes
 

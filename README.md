@@ -259,8 +259,13 @@ the producer never starts without its lock. The systemd template includes
 `RestartPreventExitStatus=75`, preventing `Restart=on-failure` from repeatedly
 restarting a blocked instance. Stop the lock holder before starting again.
 
-After acquiring the lock, other processes whose command lines contain the
-`RPi-TMon-MQTT.py` script argument are reported with PID and command line at
+The informational list includes only processes whose `argv[0]` basename starts
+with `python` and whose remaining arguments contain a path with basename
+`RPi-TMon-MQTT.py`. The current process and every ancestor in its parent chain
+are excluded, as are timeout/sudo/shell wrappers, editors and grep/pgrep tools
+that merely mention the script. Only `flock` decides whether startup is allowed.
+
+After acquiring the lock, matching other Python producers are reported with PID and command line at
 WARNING level, but do not block startup. Legacy producers such as v1.1.0 do not
 use this lock; v1 and v2 may intentionally coexist on different topics during
 migration. This warning does not replace checking that only one route writes
@@ -1260,6 +1265,8 @@ Single-instance tests use temporary lock paths and mocked process listings;
 a helper subprocess verifies kernel lock release on termination. They cover
 contention before MQTT client creation, descriptor lifetime, symlink/unopenable
 paths, and nonblocking warnings for legacy producers.
+PID-list cases include timeout/sudo/bash wrappers, editors and grep/pgrep
+searches, other Python producers, the current PID and its full ancestor chain.
 Version tests check the source header and README title against the single
 version constant, `--version` output/early exit, and the startup line before
 configuration validation or lock refusal without exposing configuration values.

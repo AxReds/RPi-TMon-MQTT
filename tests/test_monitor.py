@@ -391,6 +391,7 @@ class SingleInstanceTests(unittest.TestCase):
 
         with patch.object(Path, "glob", return_value=entries), \
                 patch.object(Path, "read_bytes", side_effect=reads) as read, \
+                patch.object(monitor.os, "getppid", return_value=0), \
                 patch.object(monitor.os, "uname", return_value=("", "", "", "", "aarch64")), \
                 patch.object(monitor.mqtt, "Client", return_value=client) as create, \
                 patch.object(monitor.Monitor, "run", side_effect=run), \
@@ -405,6 +406,65 @@ class SingleInstanceTests(unittest.TestCase):
         create.assert_called_once()
         descriptor = monitor.acquire_instance_lock(self.lock_path)
         os.close(descriptor)
+
+    def test_only_other_python_producers_are_listed_not_wrappers_or_ancestors(self):
+        script = "/PROJECT/RPi-TMon-MQTT.py"
+        commands = {
+            100: ["/usr/bin/python3", script],
+            101: ["timeout", "10", "/usr/bin/python3", script],
+            102: ["sudo", "/usr/bin/python3", script],
+            103: ["bash", "-c", f"/usr/bin/python3 {script}"],
+            104: ["code", script],
+            105: ["grep", script],
+            106: ["pgrep", "-af", script],
+            107: ["/usr/bin/python3.13", "/LEGACY/RPi-TMon-MQTT.py", "--config", "/private.json"],
+            108: ["/usr/bin/python", "RPi-TMon-MQTT.py"],
+            109: ["/usr/bin/python3", "/OTHER/script.py", "--note=RPi-TMon-MQTT.py"],
+            110: [],
+            111: ["/usr/bin/python3", "-c", f"print('{script}')"],
+            112: ["bash", "-c", "/usr/bin/python3", script],
+            113: ["/usr/bin/RPi-TMon-MQTT.py"],
+            90: ["/usr/bin/python3", script],
+            80: ["/usr/bin/python3", script],
+            70: ["timeout", "10", "/usr/bin/python3", script],
+        }
+        entries = [Path("/proc") / str(pid) for pid in commands]
+        parents = {90: 80, 80: 70, 70: 1, 1: 0}
+        inspected = []
+
+        def read_status(path):
+            self.assertEqual(path.name, "status")
+            return f"Name:\tparent\nPPid:\t{parents[int(path.parent.name)]}\n"
+
+        def read_command(path):
+            self.assertEqual(path.name, "cmdline")
+            pid = int(path.parent.name)
+            inspected.append(pid)
+            return b"\0".join(os.fsencode(arg) for arg in commands[pid]) + b"\0"
+
+        with patch.object(monitor.os, "getpid", return_value=100), \
+                patch.object(monitor.os, "getppid", return_value=90), \
+                patch.object(Path, "glob", return_value=entries), \
+                patch.object(Path, "read_text", autospec=True, side_effect=read_status), \
+                patch.object(Path, "read_bytes", autospec=True, side_effect=read_command):
+            producers = monitor.other_producers()
+        self.assertEqual(producers, [(pid, monitor.shlex.join(commands[pid]))
+                                     for pid in (107, 108)])
+        self.assertTrue({100, 90, 80, 70, 1}.isdisjoint(inspected))
+
+    def test_ancestor_exit_does_not_hide_unrelated_python_producer(self):
+        entry = Path("/proc/4321")
+        for error in (FileNotFoundError("exited"), PermissionError("denied")):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(monitor.os, "getpid", return_value=100), \
+                    patch.object(monitor.os, "getppid", return_value=90), \
+                    patch.object(Path, "read_text", side_effect=error), \
+                    patch.object(Path, "glob", return_value=[entry, Path("/proc/90")]), \
+                    patch.object(Path, "read_bytes", return_value=
+                                 b"/usr/bin/python3\0/LEGACY/RPi-TMon-MQTT.py\0") as read:
+                self.assertEqual(monitor.other_producers(),
+                                 [(4321, "/usr/bin/python3 /LEGACY/RPi-TMon-MQTT.py")])
+            read.assert_called_once()
 
     def test_monitor_failure_still_releases_lock(self):
         with patch.object(monitor, "other_producers", return_value=[]), \
