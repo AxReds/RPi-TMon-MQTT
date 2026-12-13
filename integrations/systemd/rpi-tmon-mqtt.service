@@ -8,10 +8,10 @@ StartLimitBurst=5
 [Service]
 Type=simple
 User=REPLACE_WITH_NON_ROOT_USER
-# Environment=GPIOZERO_PIN_FACTORY=native # Optional for CPU temperature only; avoids PinFactoryFallback warnings.
 WorkingDirectory=/ABSOLUTE/PATH/TO/PROJECT
-ExecStart=/ABSOLUTE/PATH/TO/PROJECT/.venv/bin/python /ABSOLUTE/PATH/TO/PROJECT/RPi-TMon-MQTT.py --config /ABSOLUTE/PATH/TO/PRIVATE/config.json
+ExecStart=/usr/bin/python3 /ABSOLUTE/PATH/TO/PROJECT/RPi-TMon-MQTT.py --config /ABSOLUTE/PATH/TO/PRIVATE/config.json
 Restart=on-failure
+RestartPreventExitStatus=75
 RestartSec=5s
 TimeoutStopSec=15s
 
