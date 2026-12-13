@@ -332,11 +332,12 @@ the original sample's millisecond precision.
 ## systemd example, not installed
 
 [rpi-tmon-mqtt.service](./systemd/rpi-tmon-mqtt.service) is a template, not proof
-of the current launcher. Replace the non-root user and absolute paths for the
-selected Python interpreter, script and private `--config`. Use the
-[dependency modes](../README.md#prerequisites-and-environment) to choose
-`/usr/bin/python3` or the installation's `.venv/bin/python`. No background
-`&` is used. The main guide supports both the dedicated-account `/opt` and
+of the current launcher. Replace the non-root user, script path and private
+`--config` path. The template defaults to `/usr/bin/python3` for system packages;
+for the alternative virtual-environment
+[dependency mode](../README.md#prerequisites-and-environment), replace only the
+first `ExecStart` argument with the installation's absolute `.venv/bin/python`.
+No background `&` is used. The main guide supports both the dedicated-account `/opt` and
 `/var/lib` layout and the
 [single-user home-directory layout](../README.md#single-user-layout-home-directory)
 with `User=pi` and an explicit absolute `--config` in `/home/pi/.config`.

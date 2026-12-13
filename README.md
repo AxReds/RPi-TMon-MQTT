@@ -36,6 +36,12 @@ remove that line from the unit or any drop-in. With system packages, the first
 configuration paths unchanged. `python3-gpiozero` is no longer required by this
 project, but other software may still use it.
 
+Add `RestartPreventExitStatus=75` under `[Service]` in the installed unit.
+After editing, run `systemd-analyze verify` on the staging unit, resolve any
+errors, then install it, run `systemctl daemon-reload` and restart the service
+once. Follow [Update to another reviewed release](#update-to-another-reviewed-release)
+for staging, cutover checks and verification.
+
 ## Prerequisites and environment
 
 - Raspberry Pi host with a 64-bit OS reporting `aarch64`; the executable checks
@@ -540,7 +546,7 @@ Fill every placeholder in that copy:
 | --- | --- |
 | `User=REPLACE_WITH_NON_ROOT_USER` | Your non-root service account, e.g. `rpimon` |
 | `WorkingDirectory=/ABSOLUTE/PATH/TO/PROJECT` | The absolute release directory |
-| First `ExecStart` argument | `/usr/bin/python3` for system packages, or absolute `INSTALL_DIR/.venv/bin/python` for a virtual environment |
+| First `ExecStart` argument | Keep the template's `/usr/bin/python3` for system packages; replace only this argument with absolute `INSTALL_DIR/.venv/bin/python` for a virtual environment |
 | Second `ExecStart` argument | Absolute `INSTALL_DIR/RPi-TMon-MQTT.py` path |
 | Path after `--config` | Absolute private configuration path |
 
@@ -552,9 +558,9 @@ WorkingDirectory=/opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG
 ExecStart=/usr/bin/python3 /opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG/RPi-TMon-MQTT.py --config /var/lib/rpi-tmon-mqtt/config.json
 ```
 
-For the alternative mode, replace `/usr/bin/python3` with the release's absolute
-`.venv/bin/python` path. The repository template remains generic; edit only the
-staging installation copy.
+For the alternative mode, replace only the first `ExecStart` argument,
+`/usr/bin/python3`, with the release's absolute `.venv/bin/python` path.
+Edit only the staging installation copy.
 
 Replace the tag placeholder too. Write literal absolute paths, not shell
 variables, into the unit. No virtual-environment activation or trailing `&` is
