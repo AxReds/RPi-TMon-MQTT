@@ -7,6 +7,7 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
+SyslogIdentifier=rpi-tmon-mqtt
 User=REPLACE_WITH_NON_ROOT_USER
 WorkingDirectory=/ABSOLUTE/PATH/TO/PROJECT
 ExecStart=/usr/bin/python3 /ABSOLUTE/PATH/TO/PROJECT/RPi-TMon-MQTT.py --config /ABSOLUTE/PATH/TO/PRIVATE/config.json

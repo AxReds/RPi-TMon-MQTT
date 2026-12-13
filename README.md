@@ -1,4 +1,4 @@
-# RPi-TMon-MQTT v2.1.0
+# RPi-TMon-MQTT v2.2.0
 
 Raspberry-Pi Temperature Monitoring with MQTT integration (RPi-TMon-MQTT)
 Copyright (C) 2022 Alessio Rossini alessior@live.com
@@ -9,13 +9,44 @@ contains CPU temperature, aggregate CPU busy and I/O wait percentages, and RAM.
 There is no second publication to the old scalar temperature topic.
 Python runs directly: no compilation or new application dependencies are needed.
 
-Version v2.1.0 follows v2.0.0. Complete the host and integration checks described
-below before activation. This compatible release adds a single-instance guard
-and reads CPU temperature directly from sysfs without changing configuration
-keys or the MQTT schema.
+Version v2.2.0 improves version visibility and the single-instance guard's
+informational PID list. Complete the host and integration checks described below
+before activation. Configuration keys and the MQTT schema are unchanged.
 Never run two producers feeding the same temperature-writing route.
 
 ## Release notes
+
+### v2.2.0
+
+- Log one INFO startup line with the script, Python and Paho MQTT versions and
+  absolute configuration path, before configuration validation and locking.
+  Configuration values and credentials are never included.
+- Add `--version`, printing `RPi-TMon-MQTT 2.2.0` and exiting successfully before
+  architecture checks, configuration loading, locking or MQTT activity.
+- Set `SyslogIdentifier=rpi-tmon-mqtt` in the systemd template so journal lines
+  identify `rpi-tmon-mqtt[PID]` rather than `python3[PID]`.
+- Correct the informational producer PID list: include only other Python
+  processes with the script path as an argument, excluding the current process
+  and every ancestor, not timeout/sudo/shell wrappers or name-search tools.
+  Lock decisions remain based only on `flock`; legacy-producer warnings remain.
+- Keep the JSON payload, topic, `schema_version` and all MQTT behavior unchanged.
+
+### Upgrading from v2.1.0
+
+Follow [Update to another reviewed release](#update-to-another-reviewed-release)
+for backups, staging and single-producer cutover checks (or its linked
+single-user update procedure). While stopped, replace the code files with the
+reviewed v2.2.0 release; preserve private configuration and any `.venv`.
+In a staging copy of the installed unit, add
+`SyslogIdentifier=rpi-tmon-mqtt` under `[Service]`, keeping existing paths and
+settings. Run `sudo systemd-analyze verify "$STAGING_DIR/rpi-tmon-mqtt.service"`
+on that filled staging copy and resolve errors before installing it.
+Install the verified unit, run `sudo systemctl daemon-reload`, then
+`sudo systemctl restart rpi-tmon-mqtt.service` once.
+Verify both the `--version` command and the new startup line in the journal
+using [Check the installed version](#check-the-installed-version), then complete
+the existing process and data-delivery checks. No MQTT or Node-RED route changes
+are required.
 
 ### v2.1.0
 
@@ -186,7 +217,20 @@ Examples using placeholder paths; complete the migration checks before starting:
 
 Missing, unreadable or invalid configuration causes an error and nonzero exit
 before any client starts. No JSON is created automatically. Error messages show
-only fixed validation reasons/field names, not values, paths or credentials.
+only fixed validation reasons/field names, not values or credentials.
+As soon as logging is configured, before configuration validation or locking,
+one INFO line identifies the version and absolute configuration path:
+
+```text
+RPi-TMon-MQTT v2.2.0 starting (Python 3.13.11, paho-mqtt <installed-version>, config /home/pi/.config/rpi-tmon-mqtt/config.json)
+```
+
+The Python and Paho versions reflect the installed runtime; the path reflects
+the selected configuration. This line also appears before a second instance's
+lock error. It contains no configuration values or credentials, even when
+configuration validation fails. `--version` prints only
+`RPi-TMon-MQTT 2.2.0` and exits 0 before architecture checks, configuration
+loading, locking or MQTT activity.
 Before activation, verify configuration paths and service-user permissions on
 the target host without disclosing credentials.
 
@@ -215,8 +259,13 @@ the producer never starts without its lock. The systemd template includes
 `RestartPreventExitStatus=75`, preventing `Restart=on-failure` from repeatedly
 restarting a blocked instance. Stop the lock holder before starting again.
 
-After acquiring the lock, other processes whose command lines contain the
-`RPi-TMon-MQTT.py` script argument are reported with PID and command line at
+The informational list includes only processes whose `argv[0]` basename starts
+with `python` and whose remaining arguments contain a path with basename
+`RPi-TMon-MQTT.py`. The current process and every ancestor in its parent chain
+are excluded, as are timeout/sudo/shell wrappers, editors and grep/pgrep tools
+that merely mention the script. Only `flock` decides whether startup is allowed.
+
+After acquiring the lock, matching other Python producers are reported with PID and command line at
 WARNING level, but do not block startup. Legacy producers such as v1.1.0 do not
 use this lock; v1 and v2 may intentionally coexist on different topics during
 migration. This warning does not replace checking that only one route writes
@@ -232,7 +281,7 @@ Exactly these ten keys are sent; this example is entirely synthetic:
 The `v1` in the MQTT topic (for example `my-raspberry-pi/host-metrics/v1`) and in
 the InfluxDB measurement `host_metrics_v1` is the version of the message schema,
 published in the JSON as `schema_version`. It is independent of the script
-version (currently v2.1.0). A new script release that keeps the same JSON contract
+version (currently v2.2.0). A new script release that keeps the same JSON contract
 keeps publishing on `.../v1`, so the Node-RED flow and the InfluxDB mapping need no
 change. The schema version changes only with an incompatible change to the JSON
 contract, which would require a new topic, a new measurement and a planned
@@ -291,7 +340,7 @@ QoS > 0 queue setting alone. If disconnected, rejected or saturated, a new
 sample is dropped with a log; no measurements are saved on disk, no recovery
 queue is maintained, and no application replay or timestamp refresh occurs.
 Already-in-flight data can be delayed or lost: QoS 0 does not acknowledge broker
-receipt. Paho 2.1.0 clears unsent QoS 0 packets on reconnect. Lost handles,
+receipt. Paho clears unsent QoS 0 packets on reconnect. Lost handles,
 including `is_published()` errors, are logged and removed without terminating
 the monitor.
 
@@ -565,7 +614,8 @@ Edit only the staging installation copy.
 Replace the tag placeholder too. Write literal absolute paths, not shell
 variables, into the unit. No virtual-environment activation or trailing `&` is
 needed: `Type=simple` runs Python in the foreground with the selected interpreter.
-Keep the template's `Restart=on-failure`, `RestartPreventExitStatus=75`, `RestartSec=5s`,
+Keep the template's `SyslogIdentifier=rpi-tmon-mqtt`, `Restart=on-failure`,
+`RestartPreventExitStatus=75`, `RestartSec=5s`,
 `StartLimitIntervalSec=60s` and `StartLimitBurst=5`.
 Exit 75 means another instance holds the lock and must not trigger a restart
 loop; see [Single-instance guard](#single-instance-guard).
@@ -787,7 +837,32 @@ Review the last hour; expect the recent connection, shutdown or error history.
 journalctl -u rpi-tmon-mqtt.service --since "-1h" --no-pager
 ```
 
-Normal startup includes `MQTT: connected` when the broker accepts the connection
+The template's `SyslogIdentifier=rpi-tmon-mqtt` makes journal lines show
+`rpi-tmon-mqtt[PID]` instead of `python3[PID]`. Unit filters (`journalctl -u`)
+keep working; filter by the identifier instead with:
+
+```sh
+journalctl -t rpi-tmon-mqtt -n 50 --no-pager
+```
+
+#### Check the installed version
+
+For the single-user layout with system packages:
+
+```sh
+/usr/bin/python3 /home/pi/RPi-TMon-MQTT/RPi-TMon-MQTT.py --version
+sudo journalctl -u rpi-tmon-mqtt.service -g " starting " -n 1 --no-pager
+```
+
+Expect `RPi-TMon-MQTT 2.2.0` on stdout and the latest startup line containing
+`RPi-TMon-MQTT v2.2.0 starting (Python ...`, the Paho version and the absolute
+private configuration path. For a virtual environment, substitute
+`/home/pi/RPi-TMon-MQTT/.venv/bin/python` in the first command.
+The command identifies installed code without starting a producer; the journal
+identifies the version used at that startup. After updating, check that the
+startup record is from the new restart, not an older invocation.
+
+Normal startup also includes `MQTT: connected` when the broker accepts the connection
 and `Collection: initial CPU baseline; skipping host sample` for the first CPU
 reading. The baseline is not an error; a later valid reading produces a sample.
 An `active` service does **not** prove MQTT delivery: the client can remain alive
@@ -1190,6 +1265,11 @@ Single-instance tests use temporary lock paths and mocked process listings;
 a helper subprocess verifies kernel lock release on termination. They cover
 contention before MQTT client creation, descriptor lifetime, symlink/unopenable
 paths, and nonblocking warnings for legacy producers.
+PID-list cases include timeout/sudo/bash wrappers, editors and grep/pgrep
+searches, other Python producers, the current PID and its full ancestor chain.
+Version tests check the source header and README title against the single
+version constant, `--version` output/early exit, and the startup line before
+configuration validation or lock refusal without exposing configuration values.
 Temperature tests cover integer/decimal millidegrees, surrounding whitespace,
 missing/unreadable files and non-numeric content, including log/drop/continue
 behavior and CPU baseline preservation. The unreadable-file case is skipped

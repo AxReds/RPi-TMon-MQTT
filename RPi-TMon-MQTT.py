@@ -1,4 +1,4 @@
-#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v2.1.0.
+#Raspberry-Pi Temperature Monitoring which publishes data to MQTT-Brocker (RPi-TMon-MQTT) - v2.2.0.
 #Copyright (C) 2020 Alessio Rossini <alessior@live.com>
 #Original source code available at https://github.com/AxReds/RPi-TMon-MQTT
 
@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import os
+import platform
 import shlex
 import signal
 import socket
@@ -33,10 +34,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import paho.mqtt as paho_mqtt
 import paho.mqtt.client as mqtt
 
 from host_metrics import HostMetricsCollector
 
+
+__version__ = "2.2.0"
 
 LOG = logging.getLogger(__name__)
 CPU_TEMP_SENSOR_FILE = "/sys/class/thermal/thermal_zone0/temp"
@@ -61,9 +65,29 @@ def acquire_instance_lock(path):
 
 
 def other_producers():
+    excluded_pids = {os.getpid()}
+    parent_pid = os.getppid()
+    while parent_pid and parent_pid not in excluded_pids:
+        excluded_pids.add(parent_pid)
+        try:
+            status = (Path("/proc") / str(parent_pid) / "status").read_text()
+        except (PermissionError, FileNotFoundError, ProcessLookupError):
+            break
+        except OSError as error:
+            LOG.warning("Single-instance guard: cannot inspect ancestor PID %s (%s)",
+                        parent_pid, error)
+            break
+        for line in status.splitlines():
+            if line.startswith("PPid:"):
+                parent_pid = int(line.split()[1])
+                break
+        else:
+            LOG.warning("Single-instance guard: missing parent for ancestor PID %s", parent_pid)
+            break
+
     processes = []
     for entry in Path("/proc").glob("[0-9]*"):
-        if not entry.name.isdecimal() or int(entry.name) == os.getpid():
+        if not entry.name.isdecimal() or int(entry.name) in excluded_pids:
             continue
         try:
             arguments = [os.fsdecode(arg) for arg in
@@ -73,7 +97,8 @@ def other_producers():
         except OSError as error:
             LOG.warning("Single-instance guard: cannot inspect PID %s (%s)", entry.name, error)
             continue
-        if any(Path(arg).name == "RPi-TMon-MQTT.py" for arg in arguments):
+        if (arguments and Path(arguments[0]).name.startswith("python")
+                and any(Path(arg).name == "RPi-TMon-MQTT.py" for arg in arguments[1:])):
             processes.append((int(entry.name), shlex.join(arguments)))
     return processes
 
@@ -200,7 +225,7 @@ class MqttPublisher:
             self._connected = not reason_code.is_failure and not self._stopping
             if self._connected:
                 self._disconnected.clear()
-                # Paho 2.1.0 reconnect discards its old QoS 0 outgoing packets.
+                # Paho reconnect discards its old QoS 0 outgoing packets.
                 if self._pending:
                     LOG.warning("MQTT: discarding %d old in-flight samples on reconnect",
                                 len(self._pending))
@@ -340,11 +365,15 @@ def install_signal_handlers(stop_event):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Publish Raspberry Pi host metrics as MQTT JSON.")
+    parser.add_argument("--version", action="version", version=f"RPi-TMon-MQTT {__version__}")
     parser.add_argument("--config", help="Absolute path, or path relative to the script directory")
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE,
                         help="Single-instance lock path (default: %(default)s)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    LOG.info("RPi-TMon-MQTT v%s starting (Python %s, paho-mqtt %s, config %s)",
+             __version__, platform.python_version(), paho_mqtt.__version__,
+             resolve_config_path(args.config).resolve())
     try:
         settings = load_settings(args.config)
     except ValueError as error:

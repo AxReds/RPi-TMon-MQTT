@@ -376,6 +376,10 @@ Older producers without locks (for example v1.1.0) found in `/proc` are only
 reported at WARNING level with PID and command line after successful
 acquisition; they do not block intentional v1/v2 migration on different topics.
 Still verify that only one route writes historical temperature.
+This informational PID list includes only Python executables with an exact
+`RPi-TMon-MQTT.py` path argument, excluding the current process and all ancestors.
+Timeout/sudo/shell wrappers and editors/grep/pgrep mentioning the script are not
+producers. This filtering does not change the `flock` decision or legacy warnings.
 
 A manual foreground test while this v2 service holds the same lock immediately
 exits with ERROR/status 75. Conversely, the service cannot start until the
@@ -388,6 +392,21 @@ For a later authorized operation, with the **actual inventoried unit name**:
 systemctl status VERIFIED_UNIT_NAME.service --no-pager
 journalctl -u VERIFIED_UNIT_NAME.service -n 100 --no-pager
 ```
+
+The template sets `SyslogIdentifier=rpi-tmon-mqtt`, so journal lines show
+`rpi-tmon-mqtt[PID]` instead of `python3[PID]`; the unit filter above still works.
+For units installed with this identifier, also use:
+
+```sh
+journalctl -t rpi-tmon-mqtt -n 100 --no-pager
+```
+
+Before configuration validation or locking, the producer logs one INFO startup
+line with its v2.2.0 script version, installed Python/Paho versions and absolute
+configuration path, never configuration values or credentials. A refused second
+instance logs it before the lock error too. Use `--version` to identify installed
+code without starting a producer; see
+[Check the installed version](../README.md#check-the-installed-version).
 
 Check a single producer process, restart counts, configuration failures,
 collection errors, drops and reconnect logs. Do not guess that this template's
