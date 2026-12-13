@@ -9,12 +9,142 @@ contains CPU temperature, aggregate CPU busy and I/O wait percentages, and RAM.
 There is no second publication to the old scalar temperature topic.
 Python runs directly: no compilation or new application dependencies are needed.
 
-Version v2.2.0 improves version visibility and the single-instance guard's
-informational PID list. Complete the host and integration checks described below
-before activation. Configuration keys and the MQTT schema are unchanged.
+Version v2.3.0 adds a guided installer and offline rollback. The producer's
+behavior, configuration keys and MQTT schema are unchanged. Complete the host
+and integration checks described below before activation.
 Never run two producers feeding the same temperature-writing route.
 
+## Install or upgrade with the guided installer
+
+An existing MQTT broker is required. The installer supports Debian-family
+aarch64 hosts with systemd as PID 1, an existing non-root service account,
+Python 3 and working sudo. It never installs or configures a broker.
+Run as your regular user after reviewing the pinned release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AxReds/RPi-TMon-MQTT/v2.3.0/install.sh -o /tmp/rpi-tmon-mqtt-install.sh && bash /tmp/rpi-tmon-mqtt-install.sh
+```
+
+Download first, inspect, then run; never pipe a moving branch into a shell.
+This URL requires the v2.3.0 tag to have been published. Before publication,
+use a reviewed local release with `--source` instead.
+
+The Bash entry point uses Python's standard library for configuration, archive
+validation and transaction handling. It checks the OS, architecture, service
+manager and sudo before installation, detects an existing unit and reuses its
+service user, application directory, working directory and private config path.
+Unknown/legacy installations, including v1.1.0 or a legacy cron launcher, stop
+with guidance to [Migrate without parallel producers](#migrate-without-parallel-producers);
+the installer never edits crontab. Unit drop-ins require manual review.
+
+Questions cover broker server/port, username, hidden password, topic, host_id,
+service user and paths. Enter retains existing values on upgrade, including the
+password; advanced settings are retained unless explicitly selected. Review the
+summary and confirm before proceeding. New installations default to the selected
+user's home directory and private configuration under that user's `.config`;
+the private directory is mode 700 and config file mode 600.
+
+Only missing `python3` and `python3-paho-mqtt` packages are installed, using apt.
+New releases use `/usr/bin/python3`; an old virtual environment and its
+interpreter are backed up for rollback rather than used by the new release.
+No apt upgrade, removal or autoremove is performed. Configuration is generated
+with Python, validated by the program's own loader and atomically installed.
+The broker check authenticates and disconnects without publishing/subscribing.
+
+The installer stages the release beside the active directory, runs its Python
+tests as the service user, verifies a staged unit, and creates a recovery point
+before stopping the old producer. The unit keeps the template's restart/lock
+settings, `SyslogIdentifier=rpi-tmon-mqtt` and versioned Description. After a
+bounded stop and producer-exit check, one start follows the swap. Verification
+checks the version, active service, zero restarts, a fresh startup record for
+MainPID and exactly one producer. Previous enabled/active state is restored;
+a verified first installation is enabled. Failures recover the previous
+installation or explicitly report recovery failure, never success.
+
+An installed v2.3.0 offers reconfiguration only and does not replace the recovery
+archive. A newer installed version is refused; use a reviewed rollback instead.
+
+```sh
+bash install.sh --dry-run --source /path/to/reviewed-release
+bash install.sh --source /path/to/reviewed-release.tar.gz --service-user example-user
+bash install.sh --help
+```
+
+`--source` accepts a directory or tar.gz with matching `__version__`, including
+the application, tests, configuration example and unit template. It avoids
+downloading application code; missing apt dependencies still require package
+access. `--dry-run` performs read-only checks and prints the paths, missing
+packages, proposed unit, backup and service actions. It uses only a private
+temporary directory, removed at exit: no apt actions, broker connection or
+service changes. Root must supply `--service-user` explicitly.
+
+The installer never reboots or changes Node-RED, InfluxDB, Grafana, broker
+configuration, crontab or other services. It writes no persistent installer log:
+terminal output only. Existing-data and end-to-end checks remain operator tasks.
+
+Exit codes: 0 success or already unchanged; 1 operation failed; 2 argument error;
+3 cancelled; 4 unsupported host/installation; 5 verification/cutover failed
+with recovery; 6 recovery failed. Inspect the error and recovery outcome, not
+just the service's apparent state.
+
+## Roll back with the installer
+
+After an upgrade, `/var/backups/rpi-tmon-mqtt/` is root-owned, mode 700, and holds
+exactly one `previous.tar` (600), `manifest.json` (600) and saved `install.sh`
+(700). The archive contains the previous application, including any `.venv`,
+unit, private config and manifest. The manifest records version and detection
+method, date, service user, paths, interpreter and enabled/active state.
+The older recovery point is replaced only after the new archive is validated.
+
+The saved installer works offline and needs no download or apt operations.
+The underlying invocation is
+`bash /var/backups/rpi-tmon-mqtt/install.sh --rollback`. Because the saved copy is
+root-private, invoke it with explicit privilege and service identity:
+
+```sh
+sudo bash /var/backups/rpi-tmon-mqtt/install.sh --rollback --service-user example-user
+```
+
+Alternatively, a regular user can run `bash install.sh --rollback` from a
+reviewed readable copy; its privileged steps access the protected backup.
+The installer displays the current version, target and backup date and requires
+typing `rollback`. Cancellation changes nothing. No previous version reports
+`nothing to roll back`; an already-restored version is left unchanged.
+
+Archive paths, manifest and unit are checked before replacement. The previous
+application/environment, unit and config are restored, verified with one start,
+and returned to their recorded enabled/active state. A previously inactive
+service is started for verification and stopped again. Failed restoration
+attempts recover the current installation and report both outcomes; the recovery
+archive and saved installer remain intact even after successful rollback.
+Run the reviewed v2.3.0 installer again to upgrade afterward.
+
+Rollback **cannot repair data already written to InfluxDB** and does not remove
+apt packages. Find the snapshot boundary in the manifest's `created_at`, then
+correlate it with the matching version/PID startup records to establish the
+actual cutover time; the snapshot time is not itself proof of a first new write:
+
+```sh
+sudo journalctl -t rpi-tmon-mqtt -g " starting " --no-pager
+```
+
+Assess affected data separately with the owner. Do not delete or replay data
+as an installation rollback step.
+
 ## Release notes
+
+### v2.3.0
+
+- Add a guided, release-pinned installer with dry-run and local-source modes.
+- Keep one self-sufficient recovery point and support delayed offline rollback.
+- Correct the v1.1.0 rollback note: it had no previous systemd unit to edit.
+- Change producer version metadata only; payload, schema, topic semantics,
+  cadence, MQTT lifecycle, lock and Node-RED adapter are unchanged.
+
+The repository tests use only fake roots and stubbed system commands. Real
+acceptance remains separate: first Debian 13 aarch64 without a thermal sensor
+(do not claim sensor validation there), then the v2.2.0 to v2.3.0 upgrade on the
+production Raspberry Pi. Neither live stage is performed by repository tests.
 
 ### v2.2.0
 
@@ -71,7 +201,7 @@ project, but other software may still use it.
 
 Add `RestartPreventExitStatus=75` under `[Service]` in the installed unit.
 In the staging copy, set the description under `[Unit]` to the version being
-installed, e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`.
+installed, e.g. `Description=Raspberry Pi host metrics over MQTT v2.3.0`.
 After editing, run `systemd-analyze verify` on the staging unit, resolve any
 errors, then install it, run `systemctl daemon-reload` and restart the service
 once. Follow [Update to another reviewed release](#update-to-another-reviewed-release)
@@ -93,7 +223,7 @@ for staging, cutover checks and verification.
 The only pin in [requirements.txt](./requirements.txt) is `paho-mqtt==2.1.0`.
 
 Choose one dependency mode below. The
-[systemd installation guide](#managing-the-systemd-service) supports both modes
+[manual installation guide](#manual-installation-alternative) supports both modes
 with a separate release directory.
 It also supports a [single-user home-directory layout](#single-user-layout-home-directory)
 with private configuration outside the code directory.
@@ -226,14 +356,14 @@ As soon as logging is configured, before configuration validation or locking,
 one INFO line identifies the version and absolute configuration path:
 
 ```text
-RPi-TMon-MQTT v2.2.0 starting (Python 3.13.11, paho-mqtt <installed-version>, config /home/pi/.config/rpi-tmon-mqtt/config.json)
+RPi-TMon-MQTT v2.3.0 starting (Python <installed-version>, paho-mqtt <installed-version>, config /home/example-user/.config/rpi-tmon-mqtt/config.json)
 ```
 
 The Python and Paho versions reflect the installed runtime; the path reflects
 the selected configuration. This line also appears before a second instance's
 lock error. It contains no configuration values or credentials, even when
 configuration validation fails. `--version` prints only
-`RPi-TMon-MQTT 2.2.0` and exits 0 before architecture checks, configuration
+`RPi-TMon-MQTT 2.3.0` and exits 0 before architecture checks, configuration
 loading, locking or MQTT activity.
 Before activation, verify configuration paths and service-user permissions on
 the target host without disclosing credentials.
@@ -285,7 +415,7 @@ Exactly these ten keys are sent; this example is entirely synthetic:
 The `v1` in the MQTT topic (for example `my-raspberry-pi/host-metrics/v1`) and in
 the InfluxDB measurement `host_metrics_v1` is the version of the message schema,
 published in the JSON as `schema_version`. It is independent of the script
-version (currently v2.2.0). A new script release that keeps the same JSON contract
+version (currently v2.3.0). A new script release that keeps the same JSON contract
 keeps publishing on `.../v1`, so the Node-RED flow and the InfluxDB mapping need no
 change. The schema version changes only with an incompatible change to the JSON
 contract, which would require a new topic, a new measurement and a planned
@@ -360,7 +490,7 @@ check it before activation, including blocked transport and DNS delays. Review
 the existing supervisor's stop deadline rather than assuming a hard real-time
 guarantee.
 
-## Managing the systemd service
+## Manual installation (alternative)
 
 All commands in this section are **instructions for an authorized installer**.
 Complete the checks before activating the service. Automatic startup is
@@ -524,7 +654,7 @@ WorkingDirectory=/home/pi/RPi-TMon-MQTT
 ExecStart=/usr/bin/python3 /home/pi/RPi-TMon-MQTT/RPi-TMon-MQTT.py --config /home/pi/.config/rpi-tmon-mqtt/config.json
 ```
 
-Also set `Description=Raspberry Pi host metrics over MQTT v2.2.0` under `[Unit]`
+Also set `Description=Raspberry Pi host metrics over MQTT v2.3.0` under `[Unit]`
 in that staging copy to match the version being installed, before verification,
 installation, daemon reload and startup.
 
@@ -573,7 +703,7 @@ cd /home/pi/RPi-TMon-MQTT &&
 
 Stop on errors. At every upgrade, stage the installed unit and set its
 description under `[Unit]` to the version being installed, e.g.
-`Description=Raspberry Pi host metrics over MQTT v2.2.0`. Verify that staging copy
+`Description=Raspberry Pi host metrics over MQTT v2.3.0`. Verify that staging copy
 with `sudo systemd-analyze verify "$STAGING_DIR/rpi-tmon-mqtt.service"` before
 installation and run `sudo systemctl daemon-reload`. After successful dependency
 installation and route checks:
@@ -625,13 +755,13 @@ Edit only the staging installation copy.
 Set the description under `[Unit]` to the version being installed, for example:
 
 ```ini
-Description=Raspberry Pi host metrics over MQTT v2.2.0
+Description=Raspberry Pi host metrics over MQTT v2.3.0
 ```
 
 This is static text: update it at every upgrade, before verifying and installing
 the staging copy, reloading systemd and restarting the service.
 `systemctl status` shows it in the header as
-`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.2.0`;
+`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.3.0`;
 systemd also uses it in the `Started`/`Stopped` journal lines. It does not
 identify the running process's version; use the startup log as described in
 [Check the installed version](#check-the-installed-version).
@@ -879,7 +1009,7 @@ systemctl status rpi-tmon-mqtt.service --no-pager
 ```
 
 Expect the header
-`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.2.0`.
+`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.3.0`.
 This description must be updated at every upgrade; it is not runtime version
 detection. The authoritative version of the running process is its startup log
 line (`RPi-TMon-MQTT vX.Y.Z starting ...`); `--version` checks the installed files.
@@ -891,8 +1021,8 @@ For the single-user layout with system packages:
 sudo journalctl -t rpi-tmon-mqtt -g " starting " -n 1 --no-pager
 ```
 
-Expect `RPi-TMon-MQTT 2.2.0` on stdout and the latest startup line containing
-`RPi-TMon-MQTT v2.2.0 starting (Python ...`, the Paho version and the absolute
+Expect `RPi-TMon-MQTT 2.3.0` on stdout and the latest startup line containing
+`RPi-TMon-MQTT v2.3.0 starting (Python ...`, the Paho version and the absolute
 private configuration path. For a virtual environment, substitute
 `/home/pi/RPi-TMon-MQTT/.venv/bin/python` in the first command.
 The command identifies installed code without starting a producer; the journal
@@ -1076,7 +1206,7 @@ For an in-place home-directory installation, use
 - Prepare a new staging unit pointing to the new interpreter/script and
    appropriate absolute `--config`. Set its description under `[Unit]` to the
    version being installed, e.g.
-   `Description=Raspberry Pi host metrics over MQTT v2.2.0`, before
+   `Description=Raspberry Pi host metrics over MQTT v2.3.0`, before
    `systemd-analyze verify`, installation, daemon reload and startup.
    Preserve a known-good previous unit.
 #### 1. Stop and verify producer exit
@@ -1133,7 +1263,7 @@ for rollback. Prepare and verify a staging unit as above, changing the first
 and private `--config` unchanged. For the home layout, the resulting line is the
 one in [Single-user layout](#single-user-layout-home-directory).
 Set the staging copy's description under `[Unit]` to the version being installed,
-e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`, before verification,
+e.g. `Description=Raspberry Pi host metrics over MQTT v2.3.0`, before verification,
 installation, daemon reload and restart.
 
 After installing that verified unit copy (and reviewing any interpreter override
@@ -1343,6 +1473,16 @@ Temperature tests cover integer/decimal millidegrees, surrounding whitespace,
 missing/unreadable files and non-numeric content, including log/drop/continue
 behavior and CPU baseline preservation. The unreadable-file case is skipped
 with a reason if the test account can bypass file permissions.
+
+Installer tests launch Bash only with `RPI_TMON_TEST_ROOT` pointing at an
+isolated temporary tree. All system paths are prefixed with that root; sudo
+privileged steps run directly against stub commands. Stubs record arguments
+outside the fake-root tree and simulate service/process/journal/package state.
+The broker result is scripted only under this test root; there is no network or
+live service activity. Real Bash, tar and the selected Python interpreter are
+used. Synthetic release tests keep staged-test execution finite while testing
+the same production staging path. Never set the test-root variable for an
+actual installation.
 
 Node.js tests use its built-in runner (18+; 22 exercised). They check exact
 schema, retained/invalid input rejection, both routes, synthetic legacy type/

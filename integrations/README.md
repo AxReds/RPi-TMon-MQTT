@@ -338,12 +338,12 @@ for the alternative virtual-environment
 [dependency mode](../README.md#prerequisites-and-environment), replace only the
 first `ExecStart` argument with the installation's absolute `.venv/bin/python`.
 In a staging copy, set the description under `[Unit]` to the version being
-installed, e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`, on first
+installed, e.g. `Description=Raspberry Pi host metrics over MQTT v2.3.0`, on first
 installation and at every upgrade, including the single-user layout. Do this
 before `systemd-analyze verify`, installation, `systemctl daemon-reload` and
 startup/restart; follow [Prepare and verify the unit](../README.md#prepare-and-verify-the-unit).
 The description is static text, shown in the `systemctl status` header as
-`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.2.0` and in
+`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.3.0` and in
 systemd's `Started`/`Stopped` journal lines; it must be updated at every upgrade.
 The authoritative running-process version is the startup log line
 (`RPi-TMon-MQTT vX.Y.Z starting ...`), for example:
@@ -422,7 +422,7 @@ journalctl -t rpi-tmon-mqtt -n 100 --no-pager
 ```
 
 Before configuration validation or locking, the producer logs one INFO startup
-line with its v2.2.0 script version, installed Python/Paho versions and absolute
+line with its v2.3.0 script version, installed Python/Paho versions and absolute
 configuration path, never configuration values or credentials. A refused second
 instance logs it before the lock error too. Use `--version` to identify installed
 code without starting a producer; see
@@ -453,7 +453,7 @@ filename is the active service.
 7. Stage the reviewed Python script and `host_metrics.py` with its pinned
    environment; update only the identified existing launcher if approved.
    For systemd, set the staging unit's description to the version being installed,
-   e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`, then run
+   e.g. `Description=Raspberry Pi host metrics over MQTT v2.3.0`, then run
    `systemd-analyze verify` and resolve errors before installation, daemon reload
    and startup.
    Start that one producer with the privately reviewed configuration.
