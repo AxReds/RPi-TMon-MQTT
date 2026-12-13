@@ -26,6 +26,7 @@ FIRST_PASSWORD = "synthetic-password-entered-for-test"
 FIRST_ANSWERS = "\n".join(["", "", "", FIRST_PASSWORD, "", "", "", "", "", "", "yes"]) + "\n"
 
 STUB = r'''
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,21 @@ command, *args = sys.argv
 command = Path(command).name
 with open(os.environ["CALLS_LOG"], "a") as log:
     log.write(json.dumps([command, *args]) + "\n")
+parent = os.getppid()
+parent_group = os.getpgid(parent)
+archive = root / "var/backups/rpi-tmon-mqtt/previous.tar"
+record = {
+    "args": [command, *args], "pid": os.getpid(), "installer": parent,
+    "pgid": os.getpgrp(), "installer_pgid": parent_group,
+    "sid": os.getsid(0), "installer_sid": os.getsid(parent),
+    "isolated": os.getpgrp() != parent_group,
+    "stdin_null": os.readlink("/proc/self/fd/0") == os.devnull,
+    "tty": [os.isatty(fd) for fd in (0, 1, 2)],
+}
+if command == "systemctl" and args[0] == "start" and archive.exists():
+    record["backup_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+with open(os.environ["PROCESS_LOG"], "a") as log:
+    log.write(json.dumps(record) + "\n")
 control = json.loads((root / "control.json").read_text())
 state_path = root / "state.json"
 state = json.loads(state_path.read_text())
@@ -56,6 +72,8 @@ def version():
 if command == "sudo":
     sys.exit(0 if args == ["-v"] else 99)
 elif command == "id":
+    if control.get("id_failure"):
+        sys.exit(7)
     print(control.get("uid", 1000))
 elif command == "uname":
     print(control.get("architecture", "aarch64"))
@@ -64,6 +82,8 @@ elif command == "getent":
     print(f"{user}:x:1000:1000:Example:/home/{user}:/bin/bash")
 elif command == "chown":
     pass
+elif command in ("cp", "mv"):
+    os.execv(os.environ["REAL_" + command.upper()], [command, *args])
 elif command == "install":
     mode, directory, paths = 0o755, False, []
     index = 0
@@ -111,6 +131,8 @@ elif command == "systemd-analyze":
         sys.exit(99)
     if control.get("unit_failure"):
         sys.exit(1)
+    if control.get("signal_before_restore") and Path(args[1]).parent.name == "restore-unit":
+        os.kill(os.getppid(), control["signal_before_restore"])
 elif command == "systemctl":
     action = args[0]
     if args[-1] != "rpi-tmon-mqtt.service" and action != "show" and action != "daemon-reload":
@@ -144,6 +166,23 @@ elif command == "systemctl":
             state["signal_sent"] = True
             save()
             os.kill(os.getppid(), interrupt["number"])
+        requests = control.get("signal_group_on_start", [])
+        if isinstance(requests, dict):
+            requests = [requests]
+        for index, request in enumerate(requests):
+            sent = state.setdefault("group_signals_sent", [])
+            if current == request["version"] and index not in sent:
+                target = os.getpgid(os.getppid())
+                if target == int(os.environ["RUNNER_PGID"]):
+                    sys.exit(99)
+                sent.append(index)
+                save()
+                with open(os.environ["GROUP_LOG"], "a") as log:
+                    log.write(json.dumps({
+                        "installer": os.getppid(), "target": target,
+                        "stub_pgid": os.getpgrp(), "signal": request["number"],
+                    }) + "\n")
+                os.killpg(os.getpgid(os.getppid()), request["number"])
         if current == control.get("drop_output_on_start"):
             (root / "output-lost").write_text("disconnected terminal")
     elif action in ("enable", "disable"):
@@ -184,6 +223,8 @@ class InstallerTests(unittest.TestCase):
         self.source = self.base / "release"
         self.calls_path = self.base / "calls.jsonl"
         self.argv_path = self.base / "python-argv"
+        self.process_path = self.base / "processes.jsonl"
+        self.group_path = self.base / "group-signals.jsonl"
         for path in (self.root, self.bin, self.source, self.base / "tmp"):
             path.mkdir()
         for path in ("etc", "proc/1", "usr/bin", "home/example-user", "etc/systemd/system"):
@@ -199,16 +240,25 @@ class InstallerTests(unittest.TestCase):
         stub.chmod(0o755)
         for name in ("sudo", "systemctl", "systemd-analyze", "journalctl", "apt-get",
                      "dpkg-query", "curl", "crontab", "ps", "id", "getent", "uname",
-                     "install", "chown"):
+                     "install", "chown", "cp", "mv"):
             (self.bin / name).symlink_to(stub)
         self.wrapper(self.root / "usr/bin/python3")
         self.create_source()
         self.env = {
-            **os.environ,
+            **{name: value for name, value in os.environ.items()
+               if name not in ("SSH_CONNECTION", "SSH_TTY", "TMUX", "STY")},
             "RPI_TMON_TEST_ROOT": str(self.root),
+            "SUDO_USER": "example-user",
+            "USER": "example-user",
+            "LOGNAME": "example-user",
             "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
             "CALLS_LOG": str(self.calls_path),
             "ARGV_LOG": str(self.argv_path),
+            "PROCESS_LOG": str(self.process_path),
+            "GROUP_LOG": str(self.group_path),
+            "RUNNER_PGID": str(os.getpgrp()),
+            "REAL_CP": shutil.which("cp"),
+            "REAL_MV": shutil.which("mv"),
             "TMPDIR": str(self.base / "tmp"),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -295,12 +345,13 @@ class InstallerTests(unittest.TestCase):
         self.save()
         return config
 
-    def invoke(self, *args, answers=None, script=None):
+    def invoke(self, *args, answers=None, script=None, stdin=None):
         if answers is None:
             answers = KEEP_ANSWERS if self.file(UNIT).exists() else FIRST_ANSWERS
         return subprocess.run(
             ["bash", str(script or ROOT / "install.sh"), *args],
-            input=answers, capture_output=True, text=True, env=self.env, timeout=100,
+            **({"stdin": stdin} if stdin is not None else {"input": answers}),
+            capture_output=True, text=True, env=self.env, timeout=100, process_group=0,
         )
 
     def install(self, **kwargs):
@@ -316,6 +367,32 @@ class InstallerTests(unittest.TestCase):
 
     def calls(self):
         return [json.loads(line) for line in self.calls_path.read_text().splitlines()]
+
+    def processes(self):
+        return [json.loads(line) for line in self.process_path.read_text().splitlines()]
+
+    def service_mutations(self):
+        return [call for call in self.calls() if call[0] == "systemctl"
+                and call[1] not in ("show", "is-active", "is-enabled")]
+
+    def assert_critical_children_isolated(self, expected=None):
+        records = self.processes()
+        authentications = [(index, record) for index, record in enumerate(records)
+                           if record["args"] == ["sudo", "-v"]]
+        self.assertEqual(len(authentications), 2)
+        for _, authentication in authentications:
+            self.assertFalse(authentication["isolated"])
+            self.assertFalse(authentication["stdin_null"])
+        start = authentications[-1][0] + 1
+        commands = {"mv", "cp", "systemctl", "journalctl"}
+        protected = [record for record in records[start:] if record["args"][0] in commands]
+        self.assertEqual({record["args"][0] for record in protected},
+                         commands if expected is None else expected)
+        for record in protected:
+            self.assertTrue(record["isolated"], record)
+            self.assertTrue(record["stdin_null"], record)
+            self.assertFalse(any(record["tty"]), record)
+            self.assertEqual(record["sid"], record["installer_sid"], record)
 
     def mutations(self):
         readonly = {"sudo", "id", "getent", "uname", "dpkg-query", "crontab", "ps"}
@@ -583,6 +660,228 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(json.loads(self.file(CONFIG).read_text()), expected)
                 self.assertFalse(list(self.file(APP).parent.glob("RPi-TMon-MQTT.old-*")))
 
+    def test_group_signals_preserve_critical_children_and_recovery(self):
+        cases = [(number, False) for number in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)]
+        cases.append((signal.SIGINT, True))
+        for number, second_signal in cases:
+            with self.subTest(signal=number.name, during_recovery=second_signal):
+                if self.file(APP).exists():
+                    shutil.rmtree(self.file(APP))
+                    shutil.rmtree(self.file(CONFIG).parent)
+                expected = self.fixture(venv=True)
+                requests = [{"version": "2.3.0", "number": int(number)}]
+                if second_signal:
+                    requests.append({"version": "2.2.0", "number": int(signal.SIGINT)})
+                self.control["signal_group_on_start"] = requests
+                self.save()
+                for log in (self.calls_path, self.process_path, self.group_path):
+                    log.unlink(missing_ok=True)
+                result = self.install()
+                self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+                self.assertIn("Automatic rollback succeeded", result.stderr)
+                self.assertIn(number.name, result.stderr)
+                self.assertIn('__version__ = "2.2.0"', self.file(APP + "/RPi-TMon-MQTT.py").read_text())
+                self.assertTrue(json.loads((self.root / "state.json").read_text())["active"])
+                self.assertEqual(json.loads(self.file(CONFIG).read_text()), expected)
+                for suffix in ("new", "old", "rollback"):
+                    self.assertFalse(list(self.file(APP).parent.glob(f"RPi-TMon-MQTT.{suffix}-*")))
+                self.assert_critical_children_isolated()
+                events = [json.loads(line) for line in self.group_path.read_text().splitlines()]
+                self.assertEqual(len(events), len(requests))
+                for event, request in zip(events, requests):
+                    self.assertEqual(event["signal"], request["number"])
+                    self.assertEqual(event["target"], event["installer"])
+                    self.assertNotEqual(event["target"], os.getpgrp())
+                    self.assertNotEqual(event["target"], event["stub_pgid"])
+
+    def test_filter_backport_process_group_fallback_is_isolated(self):
+        self.fixture(venv=True)
+        self.control["signal_group_on_start"] = {
+            "version": "2.3.0", "number": int(signal.SIGINT),
+        }
+        self.save()
+        self.wrapper(self.root / "usr/bin/python3", '''
+import subprocess
+original_popen = subprocess.Popen
+def older_popen(*args, **kwargs):
+    return original_popen(*args, **kwargs)
+subprocess.Popen = older_popen
+''')
+        result = self.install()
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertIn("Automatic rollback succeeded", result.stderr)
+        self.assertTrue(json.loads((self.root / "state.json").read_text())["active"])
+        self.assert_critical_children_isolated()
+
+    def test_privileged_critical_commands_are_noninteractive(self):
+        self.wrapper(self.root / "usr/bin/python3", '''
+import ast, os, subprocess, sys
+from pathlib import Path
+from types import SimpleNamespace
+tree = ast.parse(open("/dev/fd/3").read())
+failure = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Failure")
+installer = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Installer")
+run = next(node for node in installer.body if isinstance(node, ast.FunctionDef) and node.name == "run")
+namespace = {"Path": Path, "subprocess": subprocess, "os": os}
+exec(compile(ast.Module(body=[failure, run], type_ignores=[]), "<installer-run>", "exec"), namespace)
+recorded = []
+result_code = 0
+def capture(command, **kwargs):
+    recorded.append((command, kwargs))
+    return subprocess.CompletedProcess(command, result_code, b"", b"")
+original_run = subprocess.run
+subprocess.run = capture
+try:
+    subject = SimpleNamespace(root=None, _critical=True, _recovering=0, _has_process_group=True)
+    for critical, recovering in ((True, 0), (False, 1)):
+        subject._critical, subject._recovering = critical, recovering
+        namespace["run"](subject, ["/synthetic/command"], privileged=True, user="example-user")
+        command, options = recorded[-1]
+        assert command == ["sudo", "-n", "-u", "example-user", "--", "/synthetic/command"]
+        assert options["stdin"] == subprocess.DEVNULL and options["process_group"] == 0
+        assert options["capture_output"] is True
+    result_code = 1
+    try:
+        namespace["run"](subject, ["/synthetic/command"], privileged=True)
+    except namespace["Failure"] as error:
+        assert error.code == 1 and "failed (exit 1)" in str(error)
+    else:
+        raise AssertionError("non-interactive sudo failure must raise Failure")
+finally:
+    subprocess.run = original_run
+sys.exit(0)
+''')
+        self.assert_ok(self.install())
+
+    def test_pre_cutover_signals_cancel_staging_and_manual_restore(self):
+        self.fixture()
+        original_test = (self.source / "tests/test_smoke.py").read_text()
+        for number in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(phase="staging", signal=number.name):
+                (self.source / "tests/test_smoke.py").write_text(
+                    f"import os\nos.kill(os.getppid(), {int(number)})\n"
+                )
+                self.calls_path.unlink(missing_ok=True)
+                before = self.tree_hash()
+                result = self.install()
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn("No cutover started", result.stderr)
+                self.assertIn(number.name, result.stderr)
+                self.assertEqual(self.tree_hash(), before)
+                self.assertFalse(self.service_mutations())
+                self.assertFalse(list(self.file(APP).parent.glob("RPi-TMon-MQTT.new-*")))
+        (self.source / "tests/test_smoke.py").write_text(original_test)
+        self.assert_ok(self.install())
+        for number in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(phase="before restore", signal=number.name):
+                self.control["signal_before_restore"] = int(number)
+                self.save()
+                self.calls_path.unlink()
+                before = self.tree_hash()
+                result = self.rollback()
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn("No cutover started", result.stderr)
+                self.assertEqual(self.tree_hash(), before)
+                self.assertFalse(self.service_mutations())
+                self.assertFalse(list(self.file(APP).parent.glob("RPi-TMon-MQTT.new-*")))
+
+    def test_error_reporting_preserves_ordinary_and_protected_failures(self):
+        for early in (True, False):
+            with self.subTest(before_wrapping=early):
+                self.control = {"id_failure": True} if early else {"architecture": "x86_64"}
+                self.save()
+                before = self.tree_hash()
+                result = self.install()
+                expected = "id failed (exit 7)" if early else "aarch64 architecture required"
+                self.assertEqual(result.returncode, 1 if early else 4)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("AttributeError", result.stderr)
+                self.assertEqual(self.tree_hash(), before)
+
+    def test_ssh_confirmation_cancels_or_requires_exact_yes_for_all_modes(self):
+        for variable in ("SSH_CONNECTION", "SSH_TTY"):
+            for response in ("", "no", "YES"):
+                with self.subTest(variable=variable, response=response):
+                    for name in ("SSH_CONNECTION", "SSH_TTY", "TMUX", "STY"):
+                        self.env.pop(name, None)
+                    self.env[variable] = "example.invalid" if variable == "SSH_CONNECTION" else "/dev/pts/synthetic"
+                    self.calls_path.unlink(missing_ok=True)
+                    before = self.tree_hash()
+                    result = self.install(answers=response + "\n")
+                    self.assertEqual(result.returncode, 3)
+                    self.assertIn("Continue without tmux or screen? [no]", result.stdout)
+                    self.assertEqual(self.tree_hash(), before)
+                    self.assertFalse(self.service_mutations())
+        self.fixture()
+        before = self.tree_hash()
+        self.assertEqual(self.install(answers="\n").returncode, 3)
+        self.assertEqual(self.tree_hash(), before)
+        result = self.install(answers="yes\n" + KEEP_ANSWERS)
+        self.assert_ok(result)
+        self.assertTrue(json.loads((self.root / "state.json").read_text())["active"])
+        for operation in (self.install, self.rollback):
+            with self.subTest(operation=operation.__name__):
+                self.calls_path.unlink()
+                before = self.tree_hash()
+                result = operation(answers="\n")
+                self.assertEqual(result.returncode, 3)
+                self.assertEqual(self.tree_hash(), before)
+                self.assertFalse(self.service_mutations())
+        self.process_path.unlink()
+        self.assert_ok(self.install(answers="yes\nyes\n" + KEEP_ANSWERS))
+        self.assert_critical_children_isolated({"mv", "systemctl", "journalctl"})
+        self.process_path.unlink()
+        self.assert_ok(self.rollback(answers="yes\nrollback\n"))
+        self.assert_critical_children_isolated()
+
+    def test_ssh_multiplexers_and_local_sessions_skip_confirmation(self):
+        cases = [
+            {"SSH_CONNECTION": "example.invalid", "TMUX": "synthetic-session"},
+            {"SSH_TTY": "/dev/pts/synthetic", "STY": "synthetic-session"},
+            {},
+        ]
+        for values in cases:
+            with self.subTest(environment=values):
+                if self.file(APP).exists():
+                    shutil.rmtree(self.file(APP))
+                    shutil.rmtree(self.file(CONFIG).parent)
+                    self.file(UNIT).unlink()
+                self.state.update(active=False, enabled=False)
+                self.save()
+                for name in ("SSH_CONNECTION", "SSH_TTY", "TMUX", "STY"):
+                    self.env.pop(name, None)
+                self.env.update(values)
+                self.process_path.unlink(missing_ok=True)
+                result = self.install()
+                self.assert_ok(result)
+                self.assertNotIn("Continue without tmux or screen?", result.stdout)
+                self.assert_critical_children_isolated({"mv", "systemctl", "journalctl"})
+
+    def test_ssh_dry_run_and_help_never_consume_input(self):
+        self.fixture()
+        self.assert_ok(self.install())
+        for variable in ("SSH_CONNECTION", "SSH_TTY"):
+            self.env.pop("SSH_CONNECTION", None)
+            self.env.pop("SSH_TTY", None)
+            self.env[variable] = "example.invalid" if variable == "SSH_CONNECTION" else "/dev/pts/synthetic"
+            cases = [
+                ["--dry-run", "--source", str(self.source), "--service-user", "example-user"],
+                ["--rollback", "--dry-run", "--service-user", "example-user"],
+                ["--help"],
+            ]
+            for args in cases:
+                with self.subTest(variable=variable, args=args):
+                    data = self.base / "confirmation-input"
+                    data.write_text("yes\nmust not be consumed\n")
+                    before = self.tree_hash()
+                    with data.open("rb") as stream:
+                        result = self.invoke(*args, stdin=stream)
+                        self.assertEqual(stream.tell(), 0)
+                    self.assert_ok(result)
+                    self.assertNotIn("Continue without tmux or screen?", result.stdout)
+                    self.assertEqual(self.tree_hash(), before)
+
     def test_interrupts_during_reconfiguration_and_manual_restore_recover(self):
         self.fixture()
         self.assert_ok(self.install())
@@ -640,22 +939,36 @@ if sys.argv[1] == "/dev/fd/3":
                 self.assertTrue(json.loads((self.root / "state.json").read_text())["active"])
 
     def test_double_failure_recovers_new_release_with_truthful_state(self):
-        self.fixture(venv=True)
-        self.control["fail_start_counts"] = {"2.3.0": 1, "2.2.0": 1}
-        self.save()
-        result = self.install()
-        self.assertEqual(result.returncode, 6)
-        self.assertIn("Automatic rollback failed", result.stderr)
-        self.assertIn("current-version recovery succeeded", result.stderr)
-        self.assertIn("Installed: v2.3.0 at " + APP, result.stderr)
-        self.assertIn("service: inactive, enabled", result.stderr)
-        self.assertIn('__version__ = "2.3.0"', self.file(APP + "/RPi-TMon-MQTT.py").read_text())
-        self.assertFalse(json.loads((self.root / "state.json").read_text())["active"])
-        moved = list(self.file(APP).parent.glob("RPi-TMon-MQTT.old-*"))
-        self.assertEqual(len(moved), 1)
-        self.assertIn(str(moved[0]), result.stderr)
-        self.assertIn('__version__ = "2.2.0"', (moved[0] / "RPi-TMon-MQTT.py").read_text())
-        self.assertTrue(self.file(BACKUP + "/previous.tar").is_file())
+        for active, enabled in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(active=active, enabled=enabled):
+                if self.file(APP).exists():
+                    shutil.rmtree(self.file(APP))
+                    shutil.rmtree(self.file(CONFIG).parent)
+                self.fixture(venv=True, active=active, enabled=enabled)
+                self.control["fail_start_counts"] = {"2.3.0": 1, "2.2.0": 1}
+                self.save()
+                self.process_path.unlink(missing_ok=True)
+                retained = set(self.file(APP).parent.glob("RPi-TMon-MQTT.old-*"))
+                result = self.install()
+                self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+                self.assertIn("Automatic rollback failed", result.stderr)
+                self.assertIn("current-version recovery succeeded", result.stderr)
+                self.assertIn("Installed: v2.3.0 at " + APP, result.stderr)
+                state_text = ("active" if active else "inactive") + ", " + ("enabled" if enabled else "disabled")
+                self.assertIn("service: " + state_text, result.stderr)
+                self.assertIn('__version__ = "2.3.0"', self.file(APP + "/RPi-TMon-MQTT.py").read_text())
+                state = json.loads((self.root / "state.json").read_text())
+                self.assertEqual((state["active"], state["enabled"]), (active, enabled))
+                moved = set(self.file(APP).parent.glob("RPi-TMon-MQTT.old-*")) - retained
+                self.assertEqual(len(moved), 1)
+                directory = moved.pop()
+                self.assertIn(str(directory), result.stderr)
+                self.assertIn('__version__ = "2.2.0"', (directory / "RPi-TMon-MQTT.py").read_text())
+                first_start = next(record for record in self.processes()
+                                   if record["args"][:2] == ["systemctl", "start"])
+                backup = self.file(BACKUP + "/previous.tar")
+                self.assertEqual(hashlib.sha256(backup.read_bytes()).hexdigest(),
+                                 first_start["backup_sha256"])
 
     def test_failure_after_swap_automatically_restores_previous_version(self):
         expected = self.fixture(venv=True)

@@ -38,6 +38,7 @@ import datetime
 import errno
 from functools import wraps
 import getpass
+import inspect
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -106,7 +107,7 @@ class SafeTerminal:
 
 def report_error(message):
     print(message, file=sys.stderr, flush=True)
-    if sys.stderr.failed and not sys.stdout.failed:
+    if getattr(sys.stderr, "failed", False) and not getattr(sys.stdout, "failed", False):
         print(message, file=sys.stdout, flush=True)
 
 
@@ -201,12 +202,28 @@ class Installer:
         self._interrupted = None
         self._recovering = 0
         self._moved_apps = set()
+        self._has_process_group = "process_group" in inspect.signature(subprocess.Popen).parameters
         self.uid = int(self.run(["id", "-u"]).stdout.strip())
+
+    def enter_critical(self):
+        if not (self._critical or self._recovering):
+            self.run(["sudo", "-v"])
+        self._critical = True
+
+    def confirm_ssh(self):
+        if self.options.dry_run:
+            return
+        ssh = any(name in os.environ for name in ("SSH_CONNECTION", "SSH_TTY"))
+        multiplexed = any(name in os.environ for name in ("TMUX", "STY"))
+        if ssh and not multiplexed:
+            print("Warning: a dropped SSH connection can interrupt this session. Use tmux or screen.")
+            if answer("Continue without tmux or screen?", "no") != "yes":
+                raise Failure("Cancelled without tmux or screen; no changes made.", 3)
 
     def interrupt(self, signum, frame):
         self._interrupted = self._interrupted or signum
-        if not self._critical:
-            raise Failure(self.cancellation() + " No cutover started.", 5)
+        if not (self._critical or self._recovering):
+            raise Failure(self.cancellation() + " No cutover started.", 3)
 
     def cancellation(self):
         reasons = []
@@ -259,8 +276,17 @@ class Installer:
 
     def run(self, args, *, privileged=False, user=None, check=True, binary=False, **kwargs):
         command = [str(arg) for arg in args]
+        protected = self._critical or self._recovering
         if not self.root and (privileged or user is not None):
-            command = ["sudo", *(["-u", user] if user else []), "--", *command]
+            command = ["sudo", *(["-n"] if protected else []),
+                       *(["-u", user] if user else []), "--", *command]
+        if protected:
+            kwargs["stdin"] = subprocess.DEVNULL
+            if self._has_process_group:
+                kwargs["process_group"] = 0
+            else:
+                # Older filter-backported Pythons lack process_group; this engine is single-threaded.
+                kwargs["preexec_fn"] = os.setpgrp
         try:
             result = subprocess.run(command, capture_output=True, check=False,
                                     timeout=kwargs.pop("timeout", 60), **kwargs)
@@ -842,7 +868,8 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
         finally:
             self.run(["rm", "-f", "--", temporary], privileged=True)
 
-    def restore(self, bundle, manifest, *, current_version, current_method, current_interpreter):
+    def restore(self, bundle, manifest, *, current_version, current_method, current_interpreter,
+                current_enabled, current_active):
         verification = self.work / "restore-unit"
         verification.mkdir(exist_ok=True)
         self.run(["cp", bundle / "unit", verification / UNIT], privileged=True)
@@ -854,10 +881,9 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
         for path, name in ((self.path(self.unit_path), "unit"), (self.path(self.config), "config")):
             if self.exists(path):
                 self.run(["cp", "-a", path, current / name], privileged=True)
-        was_enabled, was_active = self.service_state()
         moved_app = False
         installed_app = False
-        self._critical = True
+        self.enter_critical()
         try:
             self.checkpoint()
             self.stop()
@@ -894,9 +920,9 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
                         if (current / name).exists():
                             self.run(["cp", "-a", current / name, path], privileged=True)
                     self.run(["systemctl", "daemon-reload"], privileged=True)
-                    self.enabled(was_enabled)
+                    self.enabled(current_enabled)
                     self.start_verify(current_version, current_method, current_interpreter)
-                    if not was_active:
+                    if not current_active:
                         self.stop()
                 print("Pre-rollback installation recovered; backup remains intact.", file=sys.stderr)
             except Failure as recovery:
@@ -924,7 +950,11 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
 
     @transactional
     def rollback(self):
+        self.confirm_ssh()
+        current_state = self.service_state() if self.old else None
         bundle, manifest = self.backup_copy()
+        if current_state is None:
+            raise Failure("An installed service state is required for rollback.", 4)
         if self.old["version"] == manifest["version"]:
             print("Installed version already equals the backup version; no changes made.")
             return
@@ -937,7 +967,8 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
             raise Failure("Rollback cancelled; no changes made.", 3)
         self.restore(bundle, manifest, current_version=self.old["version"],
                      current_method=self.old["version_method"],
-                     current_interpreter=self.old["interpreter"])
+                     current_interpreter=self.old["interpreter"],
+                     current_enabled=current_state[0], current_active=current_state[1])
         print("Backup and saved installer retained. To upgrade again, run the v2.3.0 installer.")
 
     def dry_run(self, source):
@@ -965,7 +996,7 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
         self.broker(candidate)
         saved = self.work / "original-config"
         self.run(["cp", "-a", self.path(self.config), saved], privileged=True)
-        self._critical = True
+        self.enter_critical()
         try:
             self.checkpoint()
             self.stop()
@@ -989,6 +1020,7 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
 
     @transactional
     def install(self):
+        self.confirm_ssh()
         source = self.path(self.app) if self.old and self.old["version"] == VERSION else self.prepare_source()
         if self.options.dry_run:
             self.dry_run(source)
@@ -1021,7 +1053,7 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
                 privileged=True).stdout.split()
         swapped = False
         installed_app = False
-        self._critical = True
+        self.enter_critical()
         try:
             self.checkpoint()
             if self.old:
@@ -1056,6 +1088,7 @@ sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
                             current_version=VERSION if installed_app else self.old["version"],
                             current_method="--version" if installed_app else self.old["version_method"],
                             current_interpreter="/usr/bin/python3" if installed_app else self.old["interpreter"],
+                            current_enabled=self.old["enabled"], current_active=self.old["active"],
                         )
                         if swapped and self.exists(old_dir):
                             self.remove_tree(old_dir)

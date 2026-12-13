@@ -31,12 +31,27 @@ Download first, inspect, then run; never pipe a moving branch into a shell.
 This URL requires the v2.3.0 tag to have been published. Before publication,
 use a reviewed local release with `--source` instead.
 
-Over SSH, run the installer inside **tmux or screen** so a dropped connection
-does not lose the interactive session. During cutover, SIGINT (Ctrl+C), SIGHUP
-and SIGTERM request recovery at safe checkpoints rather than interrupting a
-directory move. Further signals during recovery are deferred until the recovery
-attempt finishes, then the installer exits non-zero. Child commands keep their
-normal terminal behavior, including sudo password prompts.
+Over SSH, **tmux or screen is still required for a reliable interactive session**:
+signal isolation does not preserve output or a foreground sudo prompt after the
+terminal is lost. For installation, upgrade, reconfiguration and rollback, an
+`SSH_CONNECTION` or `SSH_TTY` environment variable without `TMUX` or `STY`
+triggers a warning and `Continue without tmux or screen? [no]`. Only the exact
+answer `yes` accepts the remaining risk; every other answer cancels with exit 3
+before changes. Local/multiplexed sessions do not prompt, and `--dry-run` and
+`--help` never ask or consume confirmation input.
+
+Immediately before each critical section, `sudo -v` refreshes credentials in the
+foreground, where the operator can answer a password prompt. During cutover and
+recovery, every child command runs in its own process group with no terminal
+input/output; privileged children use non-interactive `sudo -n`. Ctrl+C or an
+SSH hangup reaches the installer but does not kill a running copy, move or
+service-management child. SIGINT/SIGHUP/SIGTERM request recovery at safe
+checkpoints; further requests during recovery are deferred until it finishes.
+A non-interactive privilege failure follows the normal failure/recovery path,
+never a background password prompt.
+Before cutover, these signals instead cancel with exit 3, remove staging and
+leave the existing application/configuration/service state unchanged. Genuine
+critical-section and recovery failures retain their failure exit codes.
 An EIO/EPIPE terminal-output failure cannot abort recovery midway. If the
 connection is gone, reconnect and inspect the service and journal; output cannot
 be delivered to a disconnected terminal. A late interrupt after verification
@@ -145,6 +160,11 @@ actually installed, the resulting service state and any retained moved
 application directories. Fallback verification uses that current release's
 interpreter and version method, not the pre-upgrade manifest. A recovered new
 release is never described as a successful restoration of the old one.
+Fallback recovery returns to the pre-upgrade enabled/active state, not the
+temporary inactive state caused by a failed new start. A previously active
+producer remains running; a previously inactive service returns to inactive
+after verification. Manual rollback captures its current enabled/active state
+at the start and uses it if it must recover the current release.
 
 Rollback **cannot repair data already written to InfluxDB** and does not remove
 apt packages. Find the snapshot boundary in the manifest's `created_at`, then
@@ -167,6 +187,11 @@ as an installation rollback step.
 - Require Python 3.12 or an extraction-filter backport; stage only program tests.
 - Make cutover and recovery interruption-safe, including terminal-output loss;
   use tmux or screen over SSH.
+- Isolate critical/recovery children from group-wide terminal signals, refresh
+  sudo credentials in the foreground and prohibit interactive child prompts.
+- Preserve pre-upgrade enabled/active state even after a double failure, cancel
+  pre-cutover signals with exit 3, and report errors safely before terminal setup.
+- Require explicit SSH confirmation outside tmux/screen, except for help/dry-run.
 - Correct the v1.1.0 rollback note: it had no previous systemd unit to edit.
 - Change producer version metadata only; payload, schema, topic semantics,
   cadence, MQTT lifecycle, lock and Node-RED adapter are unchanged.
@@ -1511,8 +1536,11 @@ outside the fake-root tree and simulate service/process/journal/package state.
 The broker result is scripted only under this test root; there is no network or
 live service activity. Real Bash, tar and the selected Python interpreter are
 used. Staging-selection tests include the real program modules and a deliberately
-failing installer module that must be excluded. Injected SIGINT/SIGHUP/SIGTERM
-and EIO/EPIPE failures exercise recovery without touching live services.
+failing installer module that must be excluded. Parent-only and group-wide
+SIGINT/SIGHUP/SIGTERM tests use an installer process group isolated from the test
+runner and record child process groups and I/O. EIO/EPIPE, double-failure state,
+pre-cutover cancellation, early reporting and SSH confirmation/input-consumption
+tests exercise recovery without touching live services or real SSH details.
 Never set the test-root variable for an actual installation.
 
 Node.js tests use its built-in runner (18+; 22 exercised). They check exact
