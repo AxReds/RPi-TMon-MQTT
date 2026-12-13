@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 import select
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,6 +116,64 @@ class FakeClock:
         return self.stopped
 
 
+class VersionTests(unittest.TestCase):
+    def test_header_and_readme_title_match_version_constant(self):
+        script = Path(monitor.__file__)
+        self.assertTrue(script.read_text().splitlines()[0].endswith(
+            f" - v{monitor.__version__}."
+        ))
+        self.assertEqual((script.parent / "README.md").read_text().splitlines()[0],
+                         f"# RPi-TMon-MQTT v{monitor.__version__}")
+
+    def test_version_exits_before_architecture_configuration_lock_or_mqtt(self):
+        with patch.object(monitor.os, "uname") as architecture, \
+                patch.object(monitor, "load_settings") as load, \
+                patch.object(monitor, "acquire_instance_lock") as acquire, \
+                patch.object(monitor.mqtt, "Client") as client, \
+                patch.object(monitor.logging, "basicConfig") as logging_setup, \
+                redirect_stdout(io.StringIO()) as output, \
+                self.assertRaises(SystemExit) as caught:
+            monitor.main(["--version"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertEqual(output.getvalue(), f"RPi-TMon-MQTT {monitor.__version__}\n")
+        for operation in (architecture, load, acquire, client, logging_setup):
+            operation.assert_not_called()
+        result = subprocess.run(
+            [sys.executable, monitor.__file__, "--version"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, output.getvalue())
+        self.assertEqual(result.stderr, "")
+
+    def test_startup_line_precedes_configuration_validation_without_exposing_values(self):
+        arguments = [None, "private/settings.json", "/PRIVATE/settings.json"]
+        for argument in arguments:
+            with self.subTest(config=argument), \
+                    patch.object(monitor.platform, "python_version", return_value="3.13.11"), \
+                    patch.object(monitor.paho_mqtt, "__version__", "2.1.test"), \
+                    patch.object(monitor, "acquire_instance_lock") as acquire, \
+                    self.assertLogs("monitor", level="INFO") as logs:
+                def invalid_config(config):
+                    self.assertEqual(len(logs.records), 1)
+                    raise ValueError("configuration contains unsupported fields")
+
+                with patch.object(monitor, "load_settings", side_effect=invalid_config):
+                    result = monitor.main([] if argument is None else ["--config", argument])
+            self.assertEqual(result, 1)
+            self.assertEqual(len(logs.records), 2)
+            self.assertEqual(logs.records[0].levelname, "INFO")
+            self.assertEqual(
+                logs.records[0].getMessage(),
+                f"RPi-TMon-MQTT v{monitor.__version__} starting "
+                f"(Python 3.13.11, paho-mqtt 2.1.test, "
+                f"config {monitor.resolve_config_path(argument).resolve()})",
+            )
+            for value in (CONFIG["username"], CONFIG["password"], CONFIG["server"]):
+                self.assertNotIn(value, "\n".join(logs.output))
+            acquire.assert_not_called()
+
+
 class SettingsTests(unittest.TestCase):
     def test_defaults_custom_operational_parameters_and_zero_keepalive(self):
         settings = monitor.Settings.from_mapping({**CONFIG, "timeout": 0})
@@ -209,15 +269,20 @@ class SingleInstanceTests(unittest.TestCase):
         try:
             with patch.object(monitor.mqtt, "Client") as client, \
                     patch.object(monitor, "other_producers", return_value=[(4321, "python script")]), \
-                    self.assertLogs("monitor", level="ERROR") as logs:
+                    self.assertLogs("monitor", level="INFO") as logs:
                 result = monitor.main(self.arguments)
             self.assertEqual(result, monitor.EXIT_INSTANCE_RUNNING)
             client.assert_not_called()
             client.return_value.connect_async.assert_not_called()
             client.return_value.publish.assert_not_called()
-            self.assertIn("another RPi-TMon-MQTT v2 instance is already running", logs.output[0])
-            self.assertIn(str(self.lock_path), logs.output[0])
-            self.assertIn("4321", logs.output[0])
+            self.assertEqual(len(logs.records), 2)
+            self.assertIn(f"RPi-TMon-MQTT v{monitor.__version__} starting ",
+                          logs.records[0].getMessage())
+            self.assertEqual(logs.records[0].levelname, "INFO")
+            self.assertEqual(logs.records[1].levelname, "ERROR")
+            self.assertIn("another RPi-TMon-MQTT v2 instance is already running", logs.output[1])
+            self.assertIn(str(self.lock_path), logs.output[1])
+            self.assertIn("4321", logs.output[1])
         finally:
             os.close(descriptor)
 

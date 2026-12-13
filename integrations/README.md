@@ -389,6 +389,21 @@ systemctl status VERIFIED_UNIT_NAME.service --no-pager
 journalctl -u VERIFIED_UNIT_NAME.service -n 100 --no-pager
 ```
 
+The template sets `SyslogIdentifier=rpi-tmon-mqtt`, so journal lines show
+`rpi-tmon-mqtt[PID]` instead of `python3[PID]`; the unit filter above still works.
+For units installed with this identifier, also use:
+
+```sh
+journalctl -t rpi-tmon-mqtt -n 100 --no-pager
+```
+
+Before configuration validation or locking, the producer logs one INFO startup
+line with its v2.2.0 script version, installed Python/Paho versions and absolute
+configuration path, never configuration values or credentials. A refused second
+instance logs it before the lock error too. Use `--version` to identify installed
+code without starting a producer; see
+[Check the installed version](../README.md#check-the-installed-version).
+
 Check a single producer process, restart counts, configuration failures,
 collection errors, drops and reconnect logs. Do not guess that this template's
 filename is the active service.
