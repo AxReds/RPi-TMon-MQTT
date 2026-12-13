@@ -117,6 +117,15 @@ class FakeClock:
 
 
 class VersionTests(unittest.TestCase):
+    def test_systemd_description_matches_version_constant(self):
+        template = (Path(monitor.__file__).parent / "integrations" / "systemd" /
+                    "rpi-tmon-mqtt.service")
+        descriptions = [line for line in template.read_text().splitlines()
+                        if line.startswith("Description=")]
+        self.assertEqual(descriptions, [
+            f"Description=Raspberry Pi host metrics over MQTT v{monitor.__version__}"
+        ])
+
     def test_header_and_readme_title_match_version_constant(self):
         script = Path(monitor.__file__)
         self.assertTrue(script.read_text().splitlines()[0].endswith(

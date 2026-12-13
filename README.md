@@ -39,7 +39,9 @@ single-user update procedure). While stopped, replace the code files with the
 reviewed v2.2.0 release; preserve private configuration and any `.venv`.
 In a staging copy of the installed unit, add
 `SyslogIdentifier=rpi-tmon-mqtt` under `[Service]`, keeping existing paths and
-settings. Run `sudo systemd-analyze verify "$STAGING_DIR/rpi-tmon-mqtt.service"`
+settings. Set `Description=Raspberry Pi host metrics over MQTT v2.2.0` under
+`[Unit]` in that staging copy to match the release being installed.
+Run `sudo systemd-analyze verify "$STAGING_DIR/rpi-tmon-mqtt.service"`
 on that filled staging copy and resolve errors before installing it.
 Install the verified unit, run `sudo systemctl daemon-reload`, then
 `sudo systemctl restart rpi-tmon-mqtt.service` once.
@@ -68,6 +70,8 @@ configuration paths unchanged. `python3-gpiozero` is no longer required by this
 project, but other software may still use it.
 
 Add `RestartPreventExitStatus=75` under `[Service]` in the installed unit.
+In the staging copy, set the description under `[Unit]` to the version being
+installed, e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`.
 After editing, run `systemd-analyze verify` on the staging unit, resolve any
 errors, then install it, run `systemctl daemon-reload` and restart the service
 once. Follow [Update to another reviewed release](#update-to-another-reviewed-release)
@@ -520,6 +524,10 @@ WorkingDirectory=/home/pi/RPi-TMon-MQTT
 ExecStart=/usr/bin/python3 /home/pi/RPi-TMon-MQTT/RPi-TMon-MQTT.py --config /home/pi/.config/rpi-tmon-mqtt/config.json
 ```
 
+Also set `Description=Raspberry Pi host metrics over MQTT v2.2.0` under `[Unit]`
+in that staging copy to match the version being installed, before verification,
+installation, daemon reload and startup.
+
 For virtual-environment mode, replace only the first `ExecStart` argument with
 `/home/pi/RPi-TMon-MQTT/.venv/bin/python`; keep the script and private config paths.
 
@@ -563,7 +571,10 @@ cd /home/pi/RPi-TMon-MQTT &&
 .venv/bin/pip install -U -r requirements.txt
 ```
 
-Stop on errors. If the installed unit changes, stage and verify it before
+Stop on errors. At every upgrade, stage the installed unit and set its
+description under `[Unit]` to the version being installed, e.g.
+`Description=Raspberry Pi host metrics over MQTT v2.2.0`. Verify that staging copy
+with `sudo systemd-analyze verify "$STAGING_DIR/rpi-tmon-mqtt.service"` before
 installation and run `sudo systemctl daemon-reload`. After successful dependency
 installation and route checks:
 
@@ -610,6 +621,20 @@ ExecStart=/usr/bin/python3 /opt/rpi-tmon-mqtt/releases/REPLACE_WITH_REVIEWED_TAG
 For the alternative mode, replace only the first `ExecStart` argument,
 `/usr/bin/python3`, with the release's absolute `.venv/bin/python` path.
 Edit only the staging installation copy.
+
+Set the description under `[Unit]` to the version being installed, for example:
+
+```ini
+Description=Raspberry Pi host metrics over MQTT v2.2.0
+```
+
+This is static text: update it at every upgrade, before verifying and installing
+the staging copy, reloading systemd and restarting the service.
+`systemctl status` shows it in the header as
+`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.2.0`;
+systemd also uses it in the `Started`/`Stopped` journal lines. It does not
+identify the running process's version; use the startup log as described in
+[Check the installed version](#check-the-installed-version).
 
 Replace the tag placeholder too. Write literal absolute paths, not shell
 variables, into the unit. No virtual-environment activation or trailing `&` is
@@ -847,11 +872,23 @@ journalctl -t rpi-tmon-mqtt -n 50 --no-pager
 
 #### Check the installed version
 
+For a quick view of the unit's static description:
+
+```sh
+systemctl status rpi-tmon-mqtt.service --no-pager
+```
+
+Expect the header
+`rpi-tmon-mqtt.service - Raspberry Pi host metrics over MQTT v2.2.0`.
+This description must be updated at every upgrade; it is not runtime version
+detection. The authoritative version of the running process is its startup log
+line (`RPi-TMon-MQTT vX.Y.Z starting ...`); `--version` checks the installed files.
+
 For the single-user layout with system packages:
 
 ```sh
 /usr/bin/python3 /home/pi/RPi-TMon-MQTT/RPi-TMon-MQTT.py --version
-sudo journalctl -u rpi-tmon-mqtt.service -g " starting " -n 1 --no-pager
+sudo journalctl -t rpi-tmon-mqtt -g " starting " -n 1 --no-pager
 ```
 
 Expect `RPi-TMon-MQTT 2.2.0` on stdout and the latest startup line containing
@@ -861,6 +898,27 @@ private configuration path. For a virtual environment, substitute
 The command identifies installed code without starting a producer; the journal
 identifies the version used at that startup. After updating, check that the
 startup record is from the new restart, not an older invocation.
+
+For an already installed v2.2.0 service, changing only the description does not
+require a restart. Copy the installed unit to a fresh staging directory, preserving
+all other settings, then edit only its description under `[Unit]` to
+`Description=Raspberry Pi host metrics over MQTT v2.2.0`:
+
+```sh
+STAGING_DIR="$(mktemp -d)"
+sudo cp /etc/systemd/system/rpi-tmon-mqtt.service "$STAGING_DIR/rpi-tmon-mqtt.service"
+```
+
+After editing that staging copy, verify and install it, then reload systemd:
+
+```sh
+sudo systemd-analyze verify "$STAGING_DIR/rpi-tmon-mqtt.service" &&
+sudo install -o root -g root -m 0644 "$STAGING_DIR/rpi-tmon-mqtt.service" /etc/systemd/system/rpi-tmon-mqtt.service &&
+sudo systemctl daemon-reload
+```
+
+Stop on any error. No service restart is needed for this description-only change;
+the running process and its startup record remain unchanged.
 
 Normal startup also includes `MQTT: connected` when the broker accepts the connection
 and `Collection: initial CPU baseline; skipping host sample` for the first CPU
@@ -1015,8 +1073,12 @@ For an in-place home-directory installation, use
    Node-RED input before cutover. Reuse existing configuration only if compatible;
    otherwise prepare a separate private versioned file with noclobber and fill
    it privately. Never copy a template over the real JSON.
-- Prepare and verify a new staging unit pointing to the new interpreter/script
-   and appropriate absolute `--config`. Preserve a known-good previous unit.
+- Prepare a new staging unit pointing to the new interpreter/script and
+   appropriate absolute `--config`. Set its description under `[Unit]` to the
+   version being installed, e.g.
+   `Description=Raspberry Pi host metrics over MQTT v2.2.0`, before
+   `systemd-analyze verify`, installation, daemon reload and startup.
+   Preserve a known-good previous unit.
 #### 1. Stop and verify producer exit
 
 ```sh
@@ -1070,6 +1132,9 @@ for rollback. Prepare and verify a staging unit as above, changing the first
 `ExecStart` argument to `/usr/bin/python3`; keep `User`, `WorkingDirectory`, script
 and private `--config` unchanged. For the home layout, the resulting line is the
 one in [Single-user layout](#single-user-layout-home-directory).
+Set the staging copy's description under `[Unit]` to the version being installed,
+e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`, before verification,
+installation, daemon reload and restart.
 
 After installing that verified unit copy (and reviewing any interpreter override
 in drop-ins), reload and restart:
@@ -1093,6 +1158,10 @@ updates are host-wide: restoring old code does not restore old libraries, so
 verify compatibility with the installed packages before restarting. Set
 `PREVIOUS_UNIT_FILE` to its absolute location and check the old version's
 CLI/configuration behavior rather than assuming it supports new flags.
+In the saved staging unit, set the description under `[Unit]` to the version
+being restored (e.g. `Description=Raspberry Pi host metrics over MQTT v2.2.0`
+when restoring v2.2.0), then run `systemd-analyze verify` on that filled copy
+and resolve errors before installation, daemon reload and startup.
 
 #### 1. Stop and verify producer exit
 
